@@ -14,6 +14,7 @@ type (
 	SendCallbackWithContext  = integrationtools.SendCallbackWithContext
 	ReactionCallback         = integrationtools.ReactionCallback
 	MCPManager               = integrationtools.MCPManager
+	MCPToolLister            = integrationtools.MCPToolLister
 	MCPTool                  = integrationtools.MCPTool
 	FindSkillsTool           = integrationtools.FindSkillsTool
 	InstallSkillTool         = integrationtools.InstallSkillTool

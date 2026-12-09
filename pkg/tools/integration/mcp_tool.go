@@ -1,6 +1,7 @@
 package integrationtools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -29,11 +31,31 @@ type MCPManager interface {
 	) (*mcp.CallToolResult, error)
 }
 
+// MCPToolLister is implemented by managers that can list a server's tools
+// again while it is connected (mcp.Manager does). It is separate from
+// MCPManager so a manager that only calls tools still works; an MCPTool whose
+// manager lacks it keeps the schema it was built with.
+type MCPToolLister interface {
+	RefreshTools(ctx context.Context, serverName string) ([]*mcp.Tool, error)
+}
+
+var _ toolshared.SchemaRefresher = (*MCPTool)(nil)
+
+// schemaRefreshTimeout bounds one tools/list a refresh makes, so a server
+// that stopped answering cannot hold up the call that triggered it.
+const schemaRefreshTimeout = 10 * time.Second
+
 // MCPTool wraps an MCP tool to implement the Tool interface
 type MCPTool struct {
-	manager            MCPManager
-	serverName         string
-	tool               *mcp.Tool
+	manager    MCPManager
+	serverName string
+	// tool is the definition the tool was registered with. Its Name is the
+	// tool's identity and never changes.
+	tool *mcp.Tool
+	// latest is the definition from the last RefreshSchema, nil until then.
+	// It replaces tool's description and input schema, which the server can
+	// change while the gateway runs.
+	latest             atomic.Pointer[mcp.Tool]
 	mediaStore         media.MediaStore
 	workspace          string
 	maxInlineTextRunes int
@@ -170,7 +192,7 @@ func (t *MCPTool) Name() string {
 
 // Description returns the tool description
 func (t *MCPTool) Description() string {
-	desc := t.tool.Description
+	desc := t.definition().Description
 	if desc == "" {
 		desc = fmt.Sprintf("MCP tool from %s server", t.serverName)
 	}
@@ -189,7 +211,7 @@ func (t *MCPTool) PromptMetadata() toolshared.PromptMetadata {
 // Parameters returns the tool parameters schema
 func (t *MCPTool) Parameters() map[string]any {
 	// The InputSchema is already a JSON Schema object
-	schema := t.tool.InputSchema
+	schema := t.definition().InputSchema
 
 	// Handle nil schema
 	if schema == nil {
@@ -249,6 +271,55 @@ func (t *MCPTool) Parameters() map[string]any {
 	}
 
 	return result
+}
+
+// definition returns the tool's current definition: the one from the last
+// refresh, or the one it was registered with.
+func (t *MCPTool) definition() *mcp.Tool {
+	if latest := t.latest.Load(); latest != nil {
+		return latest
+	}
+	return t.tool
+}
+
+// RefreshSchema implements toolshared.SchemaRefresher. The tool list was read
+// when the gateway started; the server may have changed this tool since (the
+// Driftwood backend changes tool arguments on deploy). It lists the server's
+// tools again and, when the server still offers this tool, uses its
+// description and input schema from now on. A server that no longer lists the
+// tool leaves it as it was: the server answers calls to it by itself.
+func (t *MCPTool) RefreshSchema(ctx context.Context) error {
+	lister, ok := t.manager.(MCPToolLister)
+	if !ok {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, schemaRefreshTimeout)
+	defer cancel()
+	listed, err := lister.RefreshTools(ctx, t.serverName)
+	if err != nil {
+		return fmt.Errorf("refresh tools of MCP server %q: %w", t.serverName, err)
+	}
+
+	for _, fresh := range listed {
+		if fresh == nil || fresh.Name != t.tool.Name {
+			continue
+		}
+		previous := t.definition()
+		t.latest.Store(fresh)
+		if !sameInputSchema(previous.InputSchema, fresh.InputSchema) {
+			logger.InfoCF("tool", "MCP tool schema changed on its server since it was listed",
+				map[string]any{"server": t.serverName, "tool": t.tool.Name})
+		}
+		return nil
+	}
+	return nil
+}
+
+func sameInputSchema(a, b any) bool {
+	aJSON, aErr := json.Marshal(a)
+	bJSON, bErr := json.Marshal(b)
+	return aErr == nil && bErr == nil && bytes.Equal(aJSON, bJSON)
 }
 
 // Execute executes the MCP tool

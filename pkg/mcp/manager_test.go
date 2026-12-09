@@ -612,6 +612,188 @@ func TestCallTool_ReconnectsWhenHTTPServerLosesSession(t *testing.T) {
 	}
 }
 
+// newStreamableToolServer serves one tool over streamable HTTP and returns the
+// SDK server, so a test can change the tool after a client has listed it.
+func newStreamableToolServer(t *testing.T, tool *sdkmcp.Tool) (*sdkmcp.Server, *httptest.Server) {
+	t.Helper()
+
+	server := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "refresh-test-server", Version: "1.0.0"}, nil)
+	addEchoTool(server, tool)
+	httpServer := httptest.NewServer(sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server {
+		return server
+	}, nil))
+	t.Cleanup(httpServer.Close)
+	return server, httpServer
+}
+
+func addEchoTool(server *sdkmcp.Server, tool *sdkmcp.Tool) {
+	sdkmcp.AddTool(server, tool, func(
+		context.Context, *sdkmcp.CallToolRequest, map[string]any,
+	) (*sdkmcp.CallToolResult, any, error) {
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "ok"}}}, nil, nil
+	})
+}
+
+func objectSchemaWith(property string) map[string]any {
+	return map[string]any{
+		"type":       "object",
+		"properties": map[string]any{property: map[string]any{"type": "string"}},
+	}
+}
+
+func toolProperty(t *testing.T, tools []*sdkmcp.Tool, name, property string) bool {
+	t.Helper()
+	for _, tool := range tools {
+		if tool.Name != name {
+			continue
+		}
+		schema, ok := tool.InputSchema.(map[string]any)
+		if !ok {
+			t.Fatalf("tool %q InputSchema = %T, want map[string]any", name, tool.InputSchema)
+		}
+		props, _ := schema["properties"].(map[string]any)
+		_, has := props[property]
+		return has
+	}
+	t.Fatalf("tool %q not in %v", name, tools)
+	return false
+}
+
+func TestRefreshTools_ReplacesTheListKeptForAServer(t *testing.T) {
+	server, httpServer := newStreamableToolServer(t, &sdkmcp.Tool{
+		Name:        "attach_demo",
+		InputSchema: objectSchemaWith("lead_id"),
+	})
+
+	conn, err := connectServer(context.Background(), "driftwood", config.MCPServerConfig{
+		Enabled: true,
+		Type:    "streamable-http",
+		URL:     httpServer.URL,
+	})
+	if err != nil {
+		t.Fatalf("connectServer() error = %v", err)
+	}
+	mgr := NewManager()
+	mgr.servers["driftwood"] = conn
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	if !toolProperty(t, conn.ToolList(), "attach_demo", "lead_id") {
+		t.Fatalf("connect should list the schema the server had: %v", conn.ToolList())
+	}
+
+	// The server's tool changes after the gateway listed it.
+	addEchoTool(server, &sdkmcp.Tool{Name: "attach_demo", InputSchema: objectSchemaWith("items")})
+
+	if !toolProperty(t, conn.ToolList(), "attach_demo", "lead_id") {
+		t.Fatal("the kept list must not change until it is refreshed")
+	}
+
+	refreshed, err := mgr.RefreshTools(context.Background(), "driftwood")
+	if err != nil {
+		t.Fatalf("RefreshTools() error = %v", err)
+	}
+	if !toolProperty(t, refreshed, "attach_demo", "items") {
+		t.Fatalf("RefreshTools() = %v, want the server's current schema", refreshed)
+	}
+	if !toolProperty(t, conn.ToolList(), "attach_demo", "items") ||
+		!toolProperty(t, mgr.GetAllTools()["driftwood"], "attach_demo", "items") {
+		t.Fatal("the list kept for the server must be the refreshed one")
+	}
+}
+
+func TestRefreshTools_KeepsTheListWhenTheServerCannotBeListed(t *testing.T) {
+	_, httpServer := newStreamableToolServer(t, &sdkmcp.Tool{
+		Name:        "attach_demo",
+		InputSchema: objectSchemaWith("lead_id"),
+	})
+
+	conn, err := connectServer(context.Background(), "driftwood", config.MCPServerConfig{
+		Enabled: true,
+		Type:    "streamable-http",
+		URL:     httpServer.URL,
+	})
+	if err != nil {
+		t.Fatalf("connectServer() error = %v", err)
+	}
+	mgr := NewManager()
+	mgr.servers["driftwood"] = conn
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	httpServer.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := mgr.RefreshTools(ctx, "driftwood"); err == nil {
+		t.Fatal("RefreshTools() on an unreachable server should fail")
+	}
+	if !toolProperty(t, conn.ToolList(), "attach_demo", "lead_id") {
+		t.Fatalf("a failed refresh must keep the list it had: %v", conn.ToolList())
+	}
+}
+
+func TestRefreshTools_ReconnectsWhenHTTPServerLosesSession(t *testing.T) {
+	originalConnectServerFunc := connectServerFunc
+	t.Cleanup(func() {
+		connectServerFunc = originalConnectServerFunc
+	})
+
+	staleConn, staleTransport, err := newScriptedServerConnection("session-1", nil, nil)
+	if err != nil {
+		t.Fatalf("newScriptedServerConnection(stale) error = %v", err)
+	}
+	staleTransport.toolListErr = fmt.Errorf(
+		`sending "tools/list": failed to connect (session ID: session-1): %w`, sdkmcp.ErrSessionMissing,
+	)
+	freshConn, _, err := newScriptedServerConnection("session-2", nil, nil)
+	if err != nil {
+		t.Fatalf("newScriptedServerConnection(fresh) error = %v", err)
+	}
+	freshConn.Tools = []*sdkmcp.Tool{{Name: "echo", InputSchema: objectSchemaWith("fresh")}}
+
+	connectCalls := 0
+	connectServerFunc = func(context.Context, string, config.MCPServerConfig) (*ServerConnection, error) {
+		connectCalls++
+		return freshConn, nil
+	}
+
+	mgr := NewManager()
+	mgr.servers["flaky"] = staleConn
+
+	refreshed, err := mgr.RefreshTools(context.Background(), "flaky")
+	if err != nil {
+		t.Fatalf("RefreshTools() error = %v", err)
+	}
+	if !toolProperty(t, refreshed, "echo", "fresh") {
+		t.Fatalf("RefreshTools() = %v, want the new connection's tools", refreshed)
+	}
+	if conn, _ := mgr.GetServer("flaky"); conn != freshConn {
+		t.Fatal("expected the manager to hold the new connection")
+	}
+	if connectCalls != 1 {
+		t.Fatalf("connectCalls = %d, want 1", connectCalls)
+	}
+}
+
+func TestRefreshTools_Errors(t *testing.T) {
+	t.Run("server missing", func(t *testing.T) {
+		_, err := NewManager().RefreshTools(context.Background(), "missing")
+		if err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("expected server not found error, got: %v", err)
+		}
+	})
+
+	t.Run("manager closed", func(t *testing.T) {
+		mgr := NewManager()
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		_, err := mgr.RefreshTools(context.Background(), "any")
+		if err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("expected manager closed error, got: %v", err)
+		}
+	})
+}
+
 func TestClose_IdempotentOnEmptyManager(t *testing.T) {
 	mgr := NewManager()
 
@@ -662,9 +844,11 @@ type scriptedTransport struct {
 	sessionID      string
 	toolCallResult *sdkmcp.CallToolResult
 	toolCallErr    error
+	toolListErr    error
 
 	mu            sync.Mutex
 	toolCallCalls int
+	toolListCalls int
 	closed        bool
 	incoming      chan jsonrpc.Message
 }
@@ -718,6 +902,26 @@ func (t *scriptedTransport) Write(ctx context.Context, msg jsonrpc.Message) erro
 
 	case "notifications/initialized":
 		return nil
+
+	case "tools/list":
+		t.mu.Lock()
+		t.toolListCalls++
+		t.mu.Unlock()
+
+		if t.toolListErr != nil {
+			return t.toolListErr
+		}
+
+		payload, err := json.Marshal(&sdkmcp.ListToolsResult{})
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case t.incoming <- &jsonrpc.Response{ID: req.ID, Result: payload}:
+			return nil
+		}
 
 	case "tools/call":
 		t.mu.Lock()

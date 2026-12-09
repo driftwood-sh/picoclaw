@@ -17,6 +17,10 @@ import (
 	"github.com/sipeed/picoclaw/pkg/tools"
 )
 
+// The manager must stay able to list a server's tools again: MCP tools use it
+// to pick up a schema the server changed after the gateway started.
+var _ tools.MCPToolLister = (*mcp.Manager)(nil)
+
 type mcpRuntime struct {
 	initOnce sync.Once
 	mu       sync.Mutex
@@ -138,7 +142,8 @@ func (al *AgentLoop) ensureMCPInitialized(ctx context.Context) error {
 		agentCount := len(agentIDs)
 
 		for serverName, conn := range servers {
-			uniqueTools += len(conn.Tools)
+			serverTools := conn.ToolList()
+			uniqueTools += len(serverTools)
 
 			// Determine whether this server's tools should be deferred (hidden).
 			// Per-server "deferred" field takes precedence over the global Discovery.Enabled.
@@ -146,7 +151,7 @@ func (al *AgentLoop) ensureMCPInitialized(ctx context.Context) error {
 			registerAsHidden := serverIsDeferred(al.cfg.Tools.MCP.Discovery.Enabled, serverCfg)
 			registeredToolsByAgent := make(map[string]map[string]struct{}, len(agentIDs))
 
-			for _, tool := range conn.Tools {
+			for _, tool := range serverTools {
 				for _, agentID := range agentIDs {
 					agent, ok := al.registry.GetAgent(agentID)
 					if !ok {

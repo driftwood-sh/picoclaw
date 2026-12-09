@@ -118,12 +118,30 @@ func loadEnvFile(path string) (map[string]string, error) {
 
 // ServerConnection represents a connection to an MCP server
 type ServerConnection struct {
-	Name        string
-	Config      config.MCPServerConfig
-	Client      *mcp.Client
-	Session     *mcp.ClientSession
+	Name    string
+	Config  config.MCPServerConfig
+	Client  *mcp.Client
+	Session *mcp.ClientSession
+	// Tools is the server's tool list when the connection was made, or when
+	// Manager.RefreshTools last replaced it. Read it with ToolList: a refresh
+	// can replace it while the gateway is running.
 	Tools       []*mcp.Tool
+	toolsMu     sync.RWMutex
 	reconnectMu sync.Mutex
+}
+
+// ToolList returns the server's current tool list. The slice is replaced, not
+// modified, by a refresh, so callers may keep it but must not change it.
+func (c *ServerConnection) ToolList() []*mcp.Tool {
+	c.toolsMu.RLock()
+	defer c.toolsMu.RUnlock()
+	return c.Tools
+}
+
+func (c *ServerConnection) setToolList(tools []*mcp.Tool) {
+	c.toolsMu.Lock()
+	defer c.toolsMu.Unlock()
+	c.Tools = tools
 }
 
 // Manager manages multiple MCP server connections
@@ -310,14 +328,14 @@ func (m *Manager) ConnectServer(
 	}
 
 	m.servers[name] = conn
-	for _, tool := range conn.Tools {
+	for _, tool := range conn.ToolList() {
 		toolName := ""
 		if tool != nil {
 			toolName = tool.Name
 		}
 		m.publishToolDiscovered(name, cfg, toolName)
 	}
-	m.publishServerEvent(runtimeevents.KindMCPServerConnected, name, cfg, len(conn.Tools), nil)
+	m.publishServerEvent(runtimeevents.KindMCPServerConnected, name, cfg, len(conn.ToolList()), nil)
 	return nil
 }
 
@@ -563,6 +581,78 @@ func (m *Manager) CallTool(
 	return result, nil
 }
 
+// RefreshTools lists a connected server's tools again, replaces the list kept
+// for it and returns the new list. A server can change its tools while the
+// gateway runs (the Driftwood backend does on every deploy that touches a
+// tool), and a streamable-HTTP server has no open stream to say so, so the
+// caller asks when a schema it holds stops matching what the model sends.
+// When the list cannot be read, the old list stays and the error is returned.
+func (m *Manager) RefreshTools(ctx context.Context, serverName string) ([]*mcp.Tool, error) {
+	if m.closed.Load() {
+		return nil, fmt.Errorf("manager is closed")
+	}
+
+	m.mu.RLock()
+	if m.closed.Load() {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("manager is closed")
+	}
+	conn, ok := m.servers[serverName]
+	if ok {
+		m.wg.Add(1)
+	}
+	m.mu.RUnlock()
+
+	if !ok {
+		return nil, fmt.Errorf("server %s not found", serverName)
+	}
+	defer m.wg.Done()
+
+	tools, err := listServerToolsStrict(ctx, conn.Session)
+	if err != nil {
+		if !shouldReconnectCallError(err) {
+			return nil, fmt.Errorf("failed to list tools: %w", err)
+		}
+		logger.WarnCF("mcp", "MCP server session was lost while refreshing tools, reconnecting",
+			map[string]any{
+				"server": serverName,
+				"error":  err.Error(),
+			})
+		// A new connection lists the tools as part of connecting.
+		reconnectedConn, reconnectErr := m.reconnectServer(ctx, serverName, conn)
+		if reconnectErr != nil {
+			return nil, fmt.Errorf("failed to recover lost MCP session: %w", reconnectErr)
+		}
+		return reconnectedConn.ToolList(), nil
+	}
+
+	conn.setToolList(tools)
+	logger.InfoCF("mcp", "Refreshed tools from MCP server",
+		map[string]any{
+			"server":    serverName,
+			"toolCount": len(tools),
+		})
+	return tools, nil
+}
+
+// listServerToolsStrict lists every tool the server offers, or fails: unlike
+// listServerTools it never returns a partial list, so a failed refresh cannot
+// replace a complete list with a short one.
+func listServerToolsStrict(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, error) {
+	var tools []*mcp.Tool
+	if initResult := session.InitializeResult(); initResult == nil || initResult.Capabilities.Tools == nil {
+		return tools, nil
+	}
+
+	for tool, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, tool)
+	}
+	return tools, nil
+}
+
 func listServerTools(
 	ctx context.Context,
 	name string,
@@ -711,8 +801,8 @@ func (m *Manager) GetAllTools() map[string][]*mcp.Tool {
 
 	result := make(map[string][]*mcp.Tool)
 	for name, conn := range m.servers {
-		if len(conn.Tools) > 0 {
-			result[name] = conn.Tools
+		if tools := conn.ToolList(); len(tools) > 0 {
+			result[name] = tools
 		}
 	}
 	return result
