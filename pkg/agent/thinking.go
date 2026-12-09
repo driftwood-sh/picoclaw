@@ -8,11 +8,15 @@ import (
 	"github.com/sipeed/picoclaw/pkg/providers"
 )
 
-// ThinkingLevel controls how the provider sends thinking parameters.
+// ThinkingLevel controls how the provider sends thinking parameters. Each
+// provider maps it onto its own API; a level a provider cannot map is left out
+// of the request. For example:
 //
-//   - "adaptive": sends {thinking: {type: "adaptive"}} + output_config.effort (Claude 4.6+)
-//   - "low"/"medium"/"high"/"xhigh": sends {thinking: {type: "enabled", budget_tokens: N}} (all models)
-//   - "off": disables thinking
+//   - anthropic: "adaptive" sends {thinking: {type: "adaptive"}} + output_config.effort (Claude 4.6+);
+//     "low"/"medium"/"high"/"xhigh" send {thinking: {type: "enabled", budget_tokens: N}}
+//   - anthropic-messages: "low"/"medium"/"high"/"xhigh"/"max" send output_config.effort, no thinking parameter
+//   - openai-responses: "off"/"low"/"medium"/"high"/"xhigh" send reasoning.effort
+//   - "off": disables thinking where the provider can
 type ThinkingLevel string
 
 const (
@@ -21,6 +25,7 @@ const (
 	ThinkingMedium   ThinkingLevel = "medium"
 	ThinkingHigh     ThinkingLevel = "high"
 	ThinkingXHigh    ThinkingLevel = "xhigh"
+	ThinkingMax      ThinkingLevel = "max"
 	ThinkingAdaptive ThinkingLevel = "adaptive"
 )
 
@@ -39,6 +44,8 @@ func parseThinkingLevel(level string) ThinkingLevel {
 		return ThinkingHigh
 	case "xhigh":
 		return ThinkingXHigh
+	case "max":
+		return ThinkingMax
 	default:
 		return ThinkingOff
 	}
@@ -46,7 +53,7 @@ func parseThinkingLevel(level string) ThinkingLevel {
 
 func isConfiguredThinkingLevel(level string) bool {
 	switch strings.ToLower(strings.TrimSpace(level)) {
-	case "off", "low", "medium", "high", "xhigh", "adaptive":
+	case "off", "low", "medium", "high", "xhigh", "max", "adaptive":
 		return true
 	default:
 		return false
