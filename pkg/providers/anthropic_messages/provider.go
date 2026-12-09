@@ -172,6 +172,31 @@ func (p *Provider) GetDefaultModel() string {
 	return "claude-sonnet-4.6"
 }
 
+// SupportsThinking reports that this provider can apply thinking_level: it
+// sends the level as output_config.effort. Without this, the agent loop
+// strips thinking_level from the options before Chat is called.
+func (p *Provider) SupportsThinking() bool {
+	return true
+}
+
+// effortForThinkingLevel maps a model entry's thinking_level onto the
+// Messages API's output_config.effort. Only the API's own effort values map;
+// "off", "adaptive" and anything unrecognized report unmapped, so no effort is
+// sent and the model's default applies (as the Responses provider does with a
+// level it cannot map).
+//
+// No thinking parameter is ever sent: current models (Opus 5.5, Sonnet 5.5)
+// think adaptively when it is omitted, and reject {type: "disabled"} and
+// {type: "enabled", budget_tokens: N} with a 400. Effort is the one control.
+func effortForThinkingLevel(level string) (string, bool) {
+	switch normalized := strings.ToLower(strings.TrimSpace(level)); normalized {
+	case "low", "medium", "high", "xhigh", "max":
+		return normalized, true
+	default:
+		return "", false
+	}
+}
+
 // buildRequestBody converts internal message format to Anthropic Messages API format.
 func buildRequestBody(
 	messages []Message,
@@ -204,6 +229,15 @@ func buildRequestBody(
 		}
 	} else if temp, ok := common.AsFloat(options["temperature"]); ok {
 		result["temperature"] = temp
+	}
+
+	// Effort goes inside output_config, never at the top level. With no
+	// thinking_level, or one that does not map, nothing is sent and the
+	// model's default effort applies.
+	if level, ok := options["thinking_level"].(string); ok {
+		if effort, mapped := effortForThinkingLevel(level); mapped {
+			result["output_config"] = map[string]any{"effort": effort}
+		}
 	}
 
 	// Process messages

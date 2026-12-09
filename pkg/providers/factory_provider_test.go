@@ -219,6 +219,34 @@ func TestCreateProviderFromConfig_OpenAIResponses(t *testing.T) {
 	}
 }
 
+// An anthropic-messages entry's thinking_level must reach the provider (it is
+// sent as output_config.effort), so the provider reports thinking support.
+func TestCreateProviderFromConfig_AnthropicMessagesSupportsThinking(t *testing.T) {
+	cfg := &config.ModelConfig{
+		ModelName:     "opus-5-5",
+		Provider:      "anthropic-messages",
+		Model:         "claude-opus-5-5",
+		APIBase:       "https://api.anthropic.com/v1",
+		ThinkingLevel: "high",
+	}
+	cfg.SetAPIKey("test-key")
+
+	provider, modelID, err := CreateProviderFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("CreateProviderFromConfig() error = %v", err)
+	}
+	if modelID != "claude-opus-5-5" {
+		t.Fatalf("modelID = %q, want %q", modelID, "claude-opus-5-5")
+	}
+	tc, ok := provider.(ThinkingCapable)
+	if !ok {
+		t.Fatalf("provider %T should implement ThinkingCapable", provider)
+	}
+	if !tc.SupportsThinking() {
+		t.Fatal("anthropic-messages provider SupportsThinking() = false, want true")
+	}
+}
+
 func TestCreateProviderFromConfig_OpenAIResponsesRequiresAPIKey(t *testing.T) {
 	cfg := &config.ModelConfig{
 		ModelName: "gpt-5-6-sol",

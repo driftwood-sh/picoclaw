@@ -418,7 +418,9 @@ func (t *ExecTool) runSync(ctx context.Context, command, cwd string) *ToolResult
 	if runtime.GOOS == "windows" {
 		cmd = exec.CommandContext(cmdCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", command)
 	} else {
-		cmd = exec.CommandContext(cmdCtx, "sh", "-c", command)
+		// bash, not sh: on Debian sh is dash, which rejects the bash syntax
+		// agents write (brace expansion, [[ ]], arrays, process substitution).
+		cmd = exec.CommandContext(cmdCtx, "bash", "-c", command)
 	}
 	if cwd != "" {
 		cmd.Dir = cwd
@@ -540,7 +542,7 @@ func (t *ExecTool) runBackground(ctx context.Context, command, cwd string, ptyEn
 	if runtime.GOOS == "windows" {
 		cmd = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", command)
 	} else {
-		cmd = exec.Command("sh", "-c", command)
+		cmd = exec.Command("bash", "-c", command) // bash, not sh: see runSync
 	}
 	if cwd != "" {
 		cmd.Dir = cwd
