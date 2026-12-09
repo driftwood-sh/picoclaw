@@ -156,7 +156,7 @@ func (al *AgentLoop) buildCommandsRuntime(
 			connected := make(map[string]int)
 			if manager := al.mcp.getManager(); manager != nil {
 				for serverName, conn := range manager.GetServers() {
-					connected[serverName] = len(conn.Tools)
+					connected[serverName] = len(conn.ToolList())
 				}
 			}
 
@@ -225,8 +225,9 @@ func (al *AgentLoop) buildCommandsRuntime(
 				return nil, fmt.Errorf("MCP server '%s' is configured but not connected", resolvedName)
 			}
 
-			toolInfos := make([]commands.MCPToolInfo, 0, len(conn.Tools))
-			for _, tool := range conn.Tools {
+			serverTools := conn.ToolList()
+			toolInfos := make([]commands.MCPToolInfo, 0, len(serverTools))
+			for _, tool := range serverTools {
 				if tool == nil {
 					continue
 				}

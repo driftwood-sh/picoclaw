@@ -273,7 +273,7 @@ func (r *ToolRegistry) ExecuteWithContext(
 	}
 
 	// Validate arguments against the tool's declared schema.
-	if err := validateToolArgs(tool.Parameters(), args); err != nil {
+	if err := validateArgs(ctx, name, tool, args); err != nil {
 		logger.WarnCF("tool", "Tool argument validation failed",
 			map[string]any{"tool": name, "error": err.Error()})
 		return ErrorResult(fmt.Sprintf("invalid arguments for tool %q: %s", name, err)).
@@ -359,6 +359,31 @@ func (r *ToolRegistry) ExecuteWithContext(
 	}
 
 	return result
+}
+
+// validateArgs checks args against the tool's declared schema. A tool that
+// can refresh its schema (SchemaRefresher) gets one refresh when the check
+// fails, and the arguments are checked again against the schema it has then.
+// The error returned comes from that schema, so the model is not told to
+// follow one the tool's owner has already replaced. Checking again even when
+// the refresh found nothing new is deliberate: a parallel call may have
+// refreshed the same tool a moment earlier.
+func validateArgs(ctx context.Context, name string, tool Tool, args map[string]any) error {
+	err := validateToolArgs(tool.Parameters(), args)
+	if err == nil {
+		return nil
+	}
+
+	refresher, ok := tool.(SchemaRefresher)
+	if !ok {
+		return err
+	}
+	if refreshErr := refresher.RefreshSchema(ctx); refreshErr != nil {
+		logger.WarnCF("tool", "Tool schema refresh failed, keeping the cached schema",
+			map[string]any{"tool": name, "error": refreshErr.Error()})
+		return err
+	}
+	return validateToolArgs(tool.Parameters(), args)
 }
 
 // sortedToolNames returns tool names in sorted order for deterministic iteration.

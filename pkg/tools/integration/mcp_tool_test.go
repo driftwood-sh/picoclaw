@@ -898,3 +898,113 @@ func TestMCPTool_Execute_WhitespaceWorkspaceDisablesArtifactPersistence(t *testi
 		t.Fatalf("expected large text to remain inline when workspace is blank, got %q", result.ForLLM)
 	}
 }
+
+// refreshingMCPManager is a MockMCPManager that can also list a server's tools again.
+type refreshingMCPManager struct {
+	MockMCPManager
+	refreshFunc func(ctx context.Context, serverName string) ([]*mcp.Tool, error)
+	refreshes   int
+}
+
+func (m *refreshingMCPManager) RefreshTools(ctx context.Context, serverName string) ([]*mcp.Tool, error) {
+	m.refreshes++
+	return m.refreshFunc(ctx, serverName)
+}
+
+func attachDemoTool(description string, schema map[string]any) *mcp.Tool {
+	return &mcp.Tool{Name: "attach_demo", Description: description, InputSchema: schema}
+}
+
+func TestMCPTool_RefreshSchema_UsesTheServersCurrentDefinition(t *testing.T) {
+	oldSchema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"lead_id": map[string]any{"type": "string"}},
+	}
+	newSchema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"items": map[string]any{"type": "array"}},
+	}
+	manager := &refreshingMCPManager{
+		refreshFunc: func(_ context.Context, serverName string) ([]*mcp.Tool, error) {
+			if serverName != "driftwood" {
+				t.Errorf("refreshed server %q, want driftwood", serverName)
+			}
+			return []*mcp.Tool{
+				{Name: "other", InputSchema: map[string]any{"type": "object"}},
+				attachDemoTool("Attach films", newSchema),
+			}, nil
+		},
+	}
+	tool := NewMCPTool(manager, "driftwood", attachDemoTool("Attach a film", oldSchema))
+
+	var _ toolshared.SchemaRefresher = tool
+	if _, ok := tool.Parameters()["properties"].(map[string]any)["lead_id"]; !ok {
+		t.Fatalf("before a refresh Parameters() = %v, want the schema it was built with", tool.Parameters())
+	}
+
+	if err := tool.RefreshSchema(context.Background()); err != nil {
+		t.Fatalf("RefreshSchema() error = %v", err)
+	}
+
+	props, _ := tool.Parameters()["properties"].(map[string]any)
+	if _, ok := props["items"]; !ok {
+		t.Fatalf("after a refresh Parameters() = %v, want the new schema", tool.Parameters())
+	}
+	if _, ok := props["lead_id"]; ok {
+		t.Fatalf("after a refresh Parameters() still has the old property: %v", props)
+	}
+	if !strings.Contains(tool.Description(), "Attach films") {
+		t.Fatalf("Description() = %q, want the refreshed description", tool.Description())
+	}
+	if tool.Name() != "mcp_driftwood_attach_demo" {
+		t.Fatalf("Name() = %q, a refresh must not rename the tool", tool.Name())
+	}
+}
+
+func TestMCPTool_RefreshSchema_KeepsTheSchemaWhenItCannotRefresh(t *testing.T) {
+	oldSchema := map[string]any{"type": "object", "properties": map[string]any{"lead_id": map[string]any{}}}
+
+	t.Run("list fails", func(t *testing.T) {
+		manager := &refreshingMCPManager{
+			refreshFunc: func(context.Context, string) ([]*mcp.Tool, error) {
+				return nil, fmt.Errorf("server unreachable")
+			},
+		}
+		tool := NewMCPTool(manager, "driftwood", attachDemoTool("Attach a film", oldSchema))
+
+		err := tool.RefreshSchema(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "server unreachable") {
+			t.Fatalf("RefreshSchema() error = %v, want the list error", err)
+		}
+		if _, ok := tool.Parameters()["properties"].(map[string]any)["lead_id"]; !ok {
+			t.Fatalf("Parameters() = %v, want the schema it had", tool.Parameters())
+		}
+	})
+
+	t.Run("server no longer lists the tool", func(t *testing.T) {
+		manager := &refreshingMCPManager{
+			refreshFunc: func(context.Context, string) ([]*mcp.Tool, error) {
+				return []*mcp.Tool{{Name: "other", InputSchema: map[string]any{"type": "object"}}}, nil
+			},
+		}
+		tool := NewMCPTool(manager, "driftwood", attachDemoTool("Attach a film", oldSchema))
+
+		if err := tool.RefreshSchema(context.Background()); err != nil {
+			t.Fatalf("RefreshSchema() error = %v", err)
+		}
+		if _, ok := tool.Parameters()["properties"].(map[string]any)["lead_id"]; !ok {
+			t.Fatalf("Parameters() = %v, want the schema it had", tool.Parameters())
+		}
+	})
+
+	t.Run("manager cannot list tools", func(t *testing.T) {
+		tool := NewMCPTool(&MockMCPManager{}, "driftwood", attachDemoTool("Attach a film", oldSchema))
+
+		if err := tool.RefreshSchema(context.Background()); err != nil {
+			t.Fatalf("RefreshSchema() error = %v", err)
+		}
+		if _, ok := tool.Parameters()["properties"].(map[string]any)["lead_id"]; !ok {
+			t.Fatalf("Parameters() = %v, want the schema it had", tool.Parameters())
+		}
+	})
+}

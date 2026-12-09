@@ -188,6 +188,22 @@ type AsyncExecutor interface {
 	ExecuteAsync(ctx context.Context, args map[string]any, cb AsyncCallback) *ToolResult
 }
 
+// SchemaRefresher is an optional interface for tools whose Parameters() is a
+// copy of a schema that another system owns and can change while the agent
+// runs (an MCP server's tool list is read once, when the gateway starts).
+//
+// The registry validates a call's arguments against Parameters() before the
+// tool runs. When that fails it calls RefreshSchema once and validates again
+// against whatever Parameters() returns then, so a call that matches what the
+// owner accepts now is not refused for matching a schema it replaced.
+type SchemaRefresher interface {
+	Tool
+	// RefreshSchema reads the current schema from its owner and starts
+	// returning it from Parameters(). On error the tool keeps the schema it
+	// had.
+	RefreshSchema(ctx context.Context) error
+}
+
 func ToolToSchema(tool Tool) map[string]any {
 	return map[string]any{
 		"type": "function",
