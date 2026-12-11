@@ -266,6 +266,21 @@ func registerSharedTools(
 			agent.Tools.Register(loadImageTool)
 		}
 
+		// load_media exists only for an agent whose model takes video or
+		// audio natively (model entry native_media); every other agent's
+		// tool list is unchanged.
+		if agent.NativeMedia.Any() && cfg.Tools.IsToolEnabled("load_media") {
+			agent.Tools.Register(tools.NewLoadMediaTool(
+				agent.Workspace,
+				cfg.Agents.Defaults.RestrictToWorkspace,
+				agent.NativeMedia,
+				cfg.Tools.LoadMedia.MaxVideoBytes,
+				cfg.Tools.LoadMedia.MaxAudioBytes,
+				nil,
+				allowReadPaths,
+			))
+		}
+
 		// Skill discovery and installation tools
 		skills_enabled := cfg.Tools.IsToolEnabled("skills")
 		find_skills_enable := cfg.Tools.IsToolEnabled("find_skills")

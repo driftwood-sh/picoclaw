@@ -102,3 +102,25 @@ func TestWrapProviderWithToolSchemaTransform_GoogleSanitizesSchemas(t *testing.T
 		t.Fatalf("sanitized parameters mismatch\n got: %#v\nwant: %#v", got, want)
 	}
 }
+
+type nativeMediaCaptureProvider struct{ toolCaptureProvider }
+
+func (p *nativeMediaCaptureProvider) SupportsNativeMedia() bool { return true }
+
+func TestWrapProviderWithToolSchemaTransform_ForwardsNativeMedia(t *testing.T) {
+	wrapped, err := wrapProviderWithToolSchemaTransform(&nativeMediaCaptureProvider{}, "simple")
+	if err != nil {
+		t.Fatalf("wrapProviderWithToolSchemaTransform() error = %v", err)
+	}
+	nm, ok := wrapped.(NativeMediaCapable)
+	if !ok || !nm.SupportsNativeMedia() {
+		t.Fatal("the schema transform hides the provider's native media")
+	}
+	plain, err := wrapProviderWithToolSchemaTransform(&toolCaptureProvider{}, "simple")
+	if err != nil {
+		t.Fatalf("wrapProviderWithToolSchemaTransform() error = %v", err)
+	}
+	if nm, ok := plain.(NativeMediaCapable); ok && nm.SupportsNativeMedia() {
+		t.Fatal("a provider without native media reports it through the transform")
+	}
+}

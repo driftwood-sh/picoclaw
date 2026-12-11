@@ -12,6 +12,7 @@ import (
 	runtimeevents "github.com/sipeed/picoclaw/pkg/events"
 	"github.com/sipeed/picoclaw/pkg/logger"
 	"github.com/sipeed/picoclaw/pkg/providers"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 )
 
 func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipeline) (turnResult, error) {
@@ -22,6 +23,14 @@ func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipel
 	// Inject turnState and AgentLoop into context so tools (e.g. spawn) can retrieve them.
 	turnCtx = withTurnState(turnCtx, ts)
 	turnCtx = WithAgentLoop(turnCtx, al)
+
+	// Audio given to the model natively is uploaded once per turn and
+	// deleted when the turn ends (each upload also expires on its own).
+	if ts.agent != nil && ts.agent.NativeMedia.Audio {
+		uploads := nativemedia.NewUploads()
+		turnCtx = nativemedia.WithUploads(turnCtx, uploads)
+		defer closeTurnUploads(ts, uploads)
+	}
 
 	al.registerActiveTurn(ts)
 	defer al.clearActiveTurn(ts)
@@ -283,6 +292,29 @@ func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipel
 		turnStatus = TurnEndStatusError
 	}
 	return result, err
+}
+
+// closeTurnUploads deletes the files uploaded for the turn's model, off the
+// turn's path so the reply is not held up. A file that cannot be deleted
+// still expires after nativemedia.UploadTTL.
+func closeTurnUploads(ts *turnState, uploads *nativemedia.Uploads) {
+	if uploads.Len() == 0 {
+		return
+	}
+	fields := map[string]any{"agent_id": ts.agentID, "turn_id": ts.turnID}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		deleted, err := uploads.Close(ctx)
+		fields["deleted"] = deleted
+		if err != nil {
+			fields["error"] = err.Error()
+			fields["expires_after"] = nativemedia.UploadTTL.String()
+			logger.WarnCF("agent", "Could not delete every media file uploaded this turn", fields)
+			return
+		}
+		logger.InfoCF("agent", "Deleted media files uploaded this turn", fields)
+	}()
 }
 
 func (al *AgentLoop) abortTurn(ts *turnState) (turnResult, error) {

@@ -234,7 +234,7 @@ Important activation rules:
 | MCP discovery | `tool_search_tool_bm25`, `tool_search_tool_regex` | Discover deferred hidden MCP tools on demand |
 | Hardware | `i2c`, `spi`, `serial` | Hardware access for supported devices and boards |
 | Messaging | `message`, `reaction` | Send outbound messages and reactions through channel integrations |
-| Media | `send_file`, `load_image`, `send_tts` | Send files, load local images into context, generate TTS output |
+| Media | `send_file`, `load_image`, `load_media`, `send_tts` | Send files, load local images into context, watch local video or hear local audio (models with `native_media` only), generate TTS output |
 | Subagents | `spawn`, `subagent`, `spawn_status`, `delegate` | Background tasks, synchronous sub-turns, task status, multi-agent delegation |
 
 ### Tool Registration Notes

@@ -42,6 +42,11 @@ type Provider struct {
 	httpClient    *http.Client
 	userAgent     string
 	tokenSource   func(ctx context.Context) (string, error)
+	// systemAsDeveloper sends the system prompt as a leading developer
+	// message instead of the top-level instructions (model entry
+	// system_as_developer_message), so models that never cache
+	// instructions cache it.
+	systemAsDeveloper bool
 }
 
 // Option configures the Azure Provider.
@@ -78,6 +83,15 @@ func WithResponsesAPIPath(path string) Option {
 		if path != "" {
 			p.responsesPath = path
 		}
+	}
+}
+
+// WithSystemAsDeveloperMessage sends the system prompt as a developer message
+// at the start of the input instead of the top-level instructions. GPT-6.2
+// Sol and GPT-6.3 Astra never cache instructions; older models cache both.
+func WithSystemAsDeveloperMessage(enabled bool) Option {
+	return func(p *Provider) {
+		p.systemAsDeveloper = enabled
 	}
 }
 
@@ -151,7 +165,14 @@ func (p *Provider) Chat(
 		return nil, fmt.Errorf("failed to build Azure request URL: %w", err)
 	}
 
-	input, instructions, replayed := orc.TranslateMessagesForModel(messages, model)
+	media := p.prepareNativeMedia(ctx, messages, options)
+	defer media.close()
+	translate := orc.TranslateOptions{
+		ReplayModel:       model,
+		MediaParts:        media.parts,
+		SystemAsDeveloper: p.systemAsDeveloper,
+	}
+	input, instructions, replayed := orc.Translate(messages, translate)
 
 	requestBody := responses.ResponseNewParams{
 		Model: model,
@@ -165,9 +186,8 @@ func (p *Provider) Chat(
 		requestBody.Instructions = openai.Opt(instructions)
 	}
 
-	if len(tools) > 0 {
-		enableWebSearch, _ := options["native_search"].(bool)
-		requestBody.Tools = orc.TranslateTools(tools, enableWebSearch)
+	if translated := buildTools(tools, options, media); len(translated) > 0 {
+		requestBody.Tools = translated
 		requestBody.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
 			OfToolChoiceMode: openai.Opt(responses.ToolChoiceOptionsAuto),
 		}
@@ -212,12 +232,31 @@ func (p *Provider) Chat(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusBadRequest && replayed.Replayed() {
-		// A replayed reasoning item or phase the API will not take (for
-		// example encrypted reasoning it can no longer verify) must not
-		// fail the turn: retry once with plain messages, as before replay.
+	if resp.StatusCode == http.StatusBadRequest && (replayed.Replayed() || media.native > 0) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		if replayRejected(body) {
+		switch {
+		case media.native > 0 && mediaRejected(body):
+			// Audio or video the API will not take (too long, an unreadable
+			// file) must not fail the turn: retry once with a note in its
+			// place, so the model knows what it was not given and why.
+			reason := apiErrorMessage(body)
+			logger.WarnCF("provider.responses", "API rejected native media; retrying without it",
+				map[string]any{"model": model, "media": media.native, "error": reason})
+			media.dropNative(messages, reason)
+			translate.MediaParts = media.parts
+			retryInput, _, _ := orc.Translate(messages, translate)
+			requestBody.Input = responses.ResponseNewParamsInputUnion{OfInputItemList: retryInput}
+			requestBody.Tools = buildTools(tools, options, media)
+			retryResp, retryErr := p.send(ctx, requestURL, requestBody)
+			if retryErr != nil {
+				return nil, retryErr
+			}
+			defer retryResp.Body.Close()
+			resp = retryResp
+		case replayed.Replayed() && replayRejected(body):
+			// A replayed reasoning item or phase the API will not take (for
+			// example encrypted reasoning it can no longer verify) must not
+			// fail the turn: retry once with plain messages, as before replay.
 			logger.WarnCF("provider.responses", "API rejected replayed reasoning; retrying without it",
 				map[string]any{
 					"model":           model,
@@ -225,7 +264,8 @@ func (p *Provider) Chat(
 					"phases":          replayed.Phases,
 					"error":           common.ResponsePreview(body, 200),
 				})
-			plain, _ := orc.TranslateMessages(messages)
+			translate.ReplayModel = ""
+			plain, _, _ := orc.Translate(messages, translate)
 			requestBody.Input = responses.ResponseNewParamsInputUnion{OfInputItemList: plain}
 			retryResp, retryErr := p.send(ctx, requestURL, requestBody)
 			if retryErr != nil {
@@ -233,7 +273,7 @@ func (p *Provider) Chat(
 			}
 			defer retryResp.Body.Close()
 			resp = retryResp
-		} else {
+		default:
 			resp.Body = io.NopCloser(bytes.NewReader(body))
 		}
 	}
@@ -242,9 +282,21 @@ func (p *Provider) Chat(
 		return nil, common.HandleErrorResponse(resp, p.apiBase)
 	}
 
-	out, err := orc.ParseResponseBody(resp.Body)
-	if err != nil {
+	var apiResp responses.Response
+	if err = json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
 		return nil, err
+	}
+	final := &apiResp
+	var usage *protocoltypes.UsageInfo
+	if media.hasVideo() {
+		final, usage, err = p.serveVideoReads(ctx, requestURL, &requestBody, final, media, model)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := orc.ParseResponseFromStruct(final)
+	if usage != nil {
+		out.Usage = usage
 	}
 	for i := range out.ReasoningItems {
 		out.ReasoningItems[i].Model = model
@@ -284,11 +336,24 @@ func (p *Provider) send(
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	if err = p.authorize(ctx, req); err != nil {
+		return nil, err
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send request: %w", err)
+	}
+	return resp, nil
+}
+
+// authorize sets the bearer token and User-Agent of a request.
+func (p *Provider) authorize(ctx context.Context, req *http.Request) error {
 	switch {
 	case p.tokenSource != nil:
 		tok, tokErr := p.tokenSource(ctx)
 		if tokErr != nil {
-			return nil, fmt.Errorf("acquiring azure identity token: %w", tokErr)
+			return fmt.Errorf("acquiring azure identity token: %w", tokErr)
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 	case p.apiKey != "":
@@ -297,12 +362,7 @@ func (p *Provider) send(
 	if p.userAgent != "" {
 		req.Header.Set("User-Agent", p.userAgent)
 	}
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
-	}
-	return resp, nil
+	return nil
 }
 
 // GetDefaultModel returns an empty string as Azure deployments are user-configured.

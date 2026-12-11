@@ -4,6 +4,7 @@ import (
 	"regexp"
 
 	"github.com/sipeed/picoclaw/pkg/media"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 	fstools "github.com/sipeed/picoclaw/pkg/tools/fs"
 )
 
@@ -15,6 +16,7 @@ type (
 	EditFileTool      = fstools.EditFileTool
 	AppendFileTool    = fstools.AppendFileTool
 	LoadImageTool     = fstools.LoadImageTool
+	LoadMediaTool     = fstools.LoadMediaTool
 	SendFileTool      = fstools.SendFileTool
 )
 
@@ -87,6 +89,17 @@ func NewLoadImageTool(
 	allowPaths ...[]*regexp.Regexp,
 ) *LoadImageTool {
 	return fstools.NewLoadImageTool(workspace, restrict, maxFileSize, store, allowPaths...)
+}
+
+func NewLoadMediaTool(
+	workspace string,
+	restrict bool,
+	kinds nativemedia.Kinds,
+	maxVideoBytes, maxAudioBytes int64,
+	store media.MediaStore,
+	allowPaths ...[]*regexp.Regexp,
+) *LoadMediaTool {
+	return fstools.NewLoadMediaTool(workspace, restrict, kinds, maxVideoBytes, maxAudioBytes, store, allowPaths...)
 }
 
 func NewSendFileTool(

@@ -6,6 +6,7 @@ import (
 
 	"github.com/sipeed/picoclaw/pkg/config"
 	"github.com/sipeed/picoclaw/pkg/providers"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 )
 
 func promptBuildRequestForTurn(
@@ -206,15 +207,46 @@ func toolResultPromptMessage(content, toolCallID string, media []string) provide
 	return promptMessageWithMetadata(msg, PromptLayerTurn, PromptSlotToolResult, PromptSourceToolResult)
 }
 
-func toolImageFollowUpPromptMessage(media []string) providers.Message {
+// toolMediaFollowUpPromptMessage carries the media of the tool results
+// above it: images as data URLs and, for a model that takes them natively,
+// videos and audio as native media LocalRefs.
+func toolMediaFollowUpPromptMessage(media []string) providers.Message {
 	msg := providers.Message{
 		Role:    "user",
-		Content: "[Loaded image from tool result above]",
+		Content: "[Loaded " + followUpMediaLabel(media) + " from tool result above]",
 	}
 	if len(media) > 0 {
 		msg.Media = append([]string(nil), media...)
 	}
 	return promptMessageWithMetadata(msg, PromptLayerTurn, PromptSlotToolResult, PromptSourceToolResult)
+}
+
+// followUpMediaLabel names what a tool-media follow-up carries: "image"
+// when it is only images (the label it always had), else the kinds in it.
+func followUpMediaLabel(media []string) string {
+	hasImage, hasVideo, hasAudio := false, false, false
+	for _, ref := range media {
+		_, kind, _, ok := nativemedia.ParseLocalRef(ref)
+		switch {
+		case !ok:
+			hasImage = true
+		case kind == nativemedia.Video:
+			hasVideo = true
+		case kind == nativemedia.Audio:
+			hasAudio = true
+		}
+	}
+	var labels []string
+	if hasImage || (!hasVideo && !hasAudio) {
+		labels = append(labels, "image")
+	}
+	if hasVideo {
+		labels = append(labels, "video")
+	}
+	if hasAudio {
+		labels = append(labels, "audio")
+	}
+	return strings.Join(labels, " and ")
 }
 
 func steeringPromptMessage(msg providers.Message) providers.Message {
