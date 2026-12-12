@@ -129,8 +129,20 @@ toolLoop:
 			return ToolControlBreak
 		}
 
-		toolName := tc.Name
-		toolArgs := cloneStringAnyMap(tc.Arguments)
+		// History retains the model's original grouped call and ID. Hooks,
+		// policy, audit and execution see the real tool and unwrapped arguments.
+		toolName, args, reply := exec.toolRoutes.resolve(tc.Name, tc.Arguments)
+		if reply != "" {
+			exec.allResponsesHandled = false
+			msg := providers.Message{Role: "tool", ToolCallID: tc.ID, Content: reply}
+			messages = append(messages, msg)
+			if !ts.opts.NoHistory {
+				ts.agent.Sessions.AddFullMessage(ts.sessionKey, msg)
+				ts.recordPersistedMessage(msg)
+			}
+			continue
+		}
+		toolArgs := cloneStringAnyMap(args)
 		denyByTurnProfile := func() bool {
 			if turnProfileToolAllowed(ts.profile, toolName) {
 				return false

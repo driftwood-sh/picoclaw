@@ -1199,7 +1199,18 @@ func (c ReadFileToolConfig) EffectiveMode() string {
 	}
 }
 
+// ToolGroup replaces a set of model-facing functions with one named tool.
+// Actions maps a short action name to an exact registry name. This never
+// registers a tool or grants access to it.
+type ToolGroup struct {
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Actions     map[string]string `json:"actions"`
+}
+
 type ToolsConfig struct {
+	Groups []ToolGroup `json:"groups,omitempty" yaml:"-"`
+
 	AllowReadPaths  []string `json:"allow_read_paths"  yaml:"-" env:"PICOCLAW_TOOLS_ALLOW_READ_PATHS"`
 	AllowWritePaths []string `json:"allow_write_paths" yaml:"-" env:"PICOCLAW_TOOLS_ALLOW_WRITE_PATHS"`
 	// FilterSensitiveData controls whether to filter sensitive values (API keys,

@@ -26,6 +26,48 @@ PicoClaw's tools configuration is located in the `tools` field of `config.json`.
 }
 ```
 
+## Tool groups
+
+Use `tools.groups` to present related tools as actions of one function. Each
+action maps to a registry name. For example, a server called `catalog` could
+expose a pair of lookup actions through a single tool.
+
+```json
+{
+  "tools": {
+    "groups": [
+      {
+        "name": "products",
+        "description": "Look up products by name or ID.",
+        "actions": {
+          "search": "mcp_catalog_search",
+          "get": "mcp_catalog_get"
+        }
+      }
+    ]
+  }
+}
+```
+
+Call `products` with `{"action":"get"}` to read the description and full
+input schema without executing anything. To run the lookup, call it with
+`{"action":"get","args":{"id":"123"}}`. Pass `"args":{}` to execute an
+action with no inputs. The menu shows parameter names, with `?` for optional
+fields and `[]` for arrays.
+
+Only actions available to the current agent and turn appear. A group with
+no available actions disappears. List each tool in one group and choose
+unique names. Existing functions take precedence over group names. If a
+tool appears more than once, the first group wins. Tools outside the
+groups, including the provider-specific `load_media` and `web_search`, keep
+their direct names.
+
+The registry and turn allowlists still use the original names. Tool hooks,
+approvals, validation and execution receive the selected tool and its
+original arguments. History retains the grouped call and its call ID.
+Omit `groups` to keep the original menu. Upgrade the runtime before adding
+this field to a configuration read by older releases.
+
 ## Sensitive Data Filtering
 
 Before tool results are sent to the LLM, PicoClaw can filter sensitive values (API keys, tokens, secrets) from the output. This prevents the LLM from seeing its own credentials.
