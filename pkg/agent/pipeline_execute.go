@@ -103,6 +103,9 @@ func inferSkillNamesFromToolCall(ts *turnState, toolName string, toolArgs map[st
 	return names
 }
 
+const steeringSkipMessage = "Skipped due to queued user message. This call did not run. " +
+	"Apply the new message first. Keep confirmed results and only resume work still requested."
+
 // ExecuteTools executes the tool loop, handling BeforeTool/ApproveTool/AfterTool hooks,
 // tool execution with async callbacks, media delivery, and steering injection.
 // Returns ToolControl indicating what the coordinator should do next:
@@ -352,7 +355,7 @@ toolLoop:
 					skipMessage := ""
 					if len(exec.pendingMessages) > 0 {
 						skipReason = "queued user steering message"
-						skipMessage = "Skipped due to queued user message."
+						skipMessage = steeringSkipMessage
 					} else if gracefulPending, _ := ts.gracefulInterruptRequested(); gracefulPending {
 						skipReason = "graceful interrupt requested"
 						skipMessage = "Skipped due to graceful interrupt."
@@ -746,7 +749,7 @@ toolLoop:
 		skipMessage := ""
 		if len(exec.pendingMessages) > 0 {
 			skipReason = "queued user steering message"
-			skipMessage = "Skipped due to queued user message."
+			skipMessage = steeringSkipMessage
 		} else if gracefulPending, _ := ts.gracefulInterruptRequested(); gracefulPending {
 			skipReason = "graceful interrupt requested"
 			skipMessage = "Skipped due to graceful interrupt."

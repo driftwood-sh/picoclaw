@@ -266,8 +266,8 @@ func TestTurnProfile_BtwCommandUsesEnabledTurnProfile(t *testing.T) {
 	systemPrompt := sideProvider.messages[0].Content
 	blockedSnippets := []string{
 		"ALWAYS use tools",
-		"When using tools",
-		"read_file tool",
+		"**Act through tools**",
+		"use the available file reader",
 		"update " + workspace + "/memory/MEMORY.md",
 	}
 	for _, snippet := range blockedSnippets {

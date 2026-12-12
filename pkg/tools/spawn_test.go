@@ -113,3 +113,18 @@ func TestSpawnTool_Execute_NilManager(t *testing.T) {
 		t.Errorf("Error message should mention manager not configured, got: %s", result.ForLLM)
 	}
 }
+
+func TestSubagentBriefKeepsScopeAndEvidenceAcrossModes(t *testing.T) {
+	for _, background := range []bool{true, false} {
+		for _, label := range []string{"", "review"} {
+			got := subagentBrief("check a document", label, background)
+			if !strings.HasSuffix(got, "Task: check a document") ||
+				!strings.Contains(got, "within your permissions") ||
+				!strings.Contains(got, "Verify the requested result") ||
+				!strings.Contains(got, "pending work") ||
+				strings.Contains(got, "background") != background {
+				t.Errorf("unexpected worker prompt %q", got)
+			}
+		}
+	}
+}

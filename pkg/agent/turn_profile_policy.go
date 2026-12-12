@@ -68,8 +68,9 @@ func turnProfileToolAllowed(profile config.EffectiveTurnProfile, name string) bo
 }
 
 func toolUseSystemPromptRule() string {
-	return "**Act through tools** - To do something, call the tool that does it; " +
-		"never say you did what no tool confirmed."
+	return "**Act through tools** - Use the current menu for callable names and inputs, " +
+		"even if earlier messages or guides name an operation differently. " +
+		"Check each result before claiming an action succeeded."
 }
 
 func filterNamesByTurnProfile(names []string, allowed []string) []string {

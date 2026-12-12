@@ -71,8 +71,20 @@ func TestGroupToolsVisibleActionsAndRouting(t *testing.T) {
 			t.Fatalf("accepted %v", bad)
 		}
 	}
-	if _, _, reply := routes.resolve("mcp_org_read", nil); !strings.Contains(reply, "records") {
-		t.Fatal("direct call was not redirected")
+	if name, args, reply := routes.resolve(
+		"mcp_org_read",
+		map[string]any{"id": "private"},
+	); name != "" || args != nil ||
+		!strings.Contains(reply, `Use records with action "read"`) ||
+		strings.Contains(reply, "private") {
+		t.Fatalf("expected actionable help without execution or echoed input, got %q", reply)
+	}
+	if _, _, reply := routes.resolve(
+		"records",
+		map[string]any{"action": "unknown"},
+	); !strings.Contains(reply, "list, read") ||
+		strings.Contains(reply, "delete") {
+		t.Fatalf("invalid action should name only visible alternatives: %q", reply)
 	}
 	if _, _, reply := routes.resolve(
 		"records",

@@ -176,7 +176,8 @@ func (cb *ContextBuilder) getIdentity(includeToolUseRule bool) string {
 	}
 	accuracyRule := "**Be accurate** - Do not claim actions you did not take."
 	if includeToolUseRule {
-		accuracyRule = "**Be accurate** - Report only what a tool confirmed."
+		accuracyRule = "**Track outcomes** - Distinguish requested, pending and completed work. " +
+			"If a result is uncertain, check the existing operation before repeating any side effect."
 	}
 	rules = append(
 		rules,
@@ -310,7 +311,7 @@ func (cb *ContextBuilder) buildSystemPromptParts(opts systemPromptBuildOptions) 
 			"read_file",
 		)
 		if opts.IncludeToolUseRule && readFileAllowed {
-			skillIntro += " To use a skill, read its SKILL.md file using the read_file tool."
+			skillIntro += " For a relevant skill, use the available file reader to open its SKILL.md unless already loaded."
 		}
 		add(PromptPart{
 			ID:     "capability.skill_catalog",

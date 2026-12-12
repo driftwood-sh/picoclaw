@@ -62,6 +62,13 @@ tool appears more than once, the first group wins. Tools outside the
 groups, including the provider-specific `load_media` and `web_search`, keep
 their direct names.
 
+The current menu takes precedence over examples in earlier turns or
+skills. A call to a grouped registry name such as `mcp_catalog_get` is
+rejected locally. The reply points to `products` and its `get` action.
+An unknown action returns only the choices available on that turn.
+Neither error executes a lookup. A skipped call after a user interruption
+also did no work. Read the new message before deciding whether to retry.
+
 The registry and turn allowlists still use the original names. Tool hooks,
 approvals, validation and execution receive the selected tool and its
 original arguments. History retains the grouped call and its call ID.

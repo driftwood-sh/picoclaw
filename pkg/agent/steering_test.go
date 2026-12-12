@@ -1973,7 +1973,8 @@ func TestAgentLoop_Steering_SkippedToolsHaveErrorResults(t *testing.T) {
 
 	foundSkipped := false
 	for _, m := range msgs {
-		if m.Role == "tool" && m.ToolCallID == "call_2" && m.Content == "Skipped due to queued user message." {
+		if m.Role == "tool" && m.ToolCallID == "call_2" && strings.Contains(m.Content, "This call did not run.") &&
+			strings.Contains(m.Content, "Apply the new message first.") {
 			foundSkipped = true
 			break
 		}
