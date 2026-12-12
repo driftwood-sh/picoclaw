@@ -147,6 +147,10 @@ func TestForceCompression_SummarizesDroppedMessages(t *testing.T) {
 	prompt := provider.calls[0].messages[0].Content
 	for _, want := range []string{
 		"pending approval ids with the exact arguments",
+		"last verified result",
+		"skipped, pending, failed and completed",
+		"Never infer approval",
+		"Omit secrets",
 		"quoted verbatim",
 		"Earlier: Aayush approved the Carta copy.",
 		"user: Queue the Faire demo, then tell me the job id.",

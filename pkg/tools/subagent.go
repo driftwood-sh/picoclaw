@@ -10,6 +10,23 @@ import (
 	"github.com/sipeed/picoclaw/pkg/providers"
 )
 
+// SubagentInstructions apply to independent tasks in both synchronous and
+// background turns. The task itself stays separate from the reusable rules.
+const SubagentInstructions = "Complete only the assigned task within your permissions. " +
+	"Verify the requested result. If one part is blocked, finish independent parts and identify the blocker. " +
+	"Return the requested format. Distinguish confirmed results from estimates and pending work."
+
+func subagentBrief(task, label string, background bool) string {
+	role := "You are a subagent"
+	if background {
+		role += " running in the background"
+	}
+	if label != "" {
+		role += fmt.Sprintf(" labeled %q", label)
+	}
+	return role + ". " + SubagentInstructions + "\n\nTask: " + task
+}
+
 // SubTurnSpawner is an interface for spawning sub-turns.
 // This avoids circular dependency between tools and agent packages.
 type SubTurnSpawner interface {
@@ -215,9 +232,7 @@ func (sm *SubagentManager) runTask(
 		)
 	} else {
 		// Fallback to legacy RunToolLoop
-		systemPrompt := `You are a subagent. Complete the given task independently and report the result.
-You have access to tools - use them as needed to complete your task.
-After completing the task, provide a clear summary of what was done.`
+		systemPrompt := SubagentInstructions
 
 		messages := []providers.Message{
 			{Role: "system", Content: systemPrompt},
@@ -396,23 +411,7 @@ func (t *SubagentTool) Execute(ctx context.Context, args map[string]any) *ToolRe
 		label = ""
 	}
 
-	// Build system prompt for subagent
-	systemPrompt := fmt.Sprintf(
-		`You are a subagent. Complete the given task independently and provide a clear, concise result.
-
-Task: %s`,
-		task,
-	)
-
-	if label != "" {
-		systemPrompt = fmt.Sprintf(
-			`You are a subagent labeled "%s". Complete the given task independently and provide a clear, concise result.
-
-Task: %s`,
-			label,
-			task,
-		)
-	}
+	systemPrompt := subagentBrief(task, label, false)
 
 	// Use spawner if available (direct SpawnSubTurn call)
 	if t.spawner != nil {

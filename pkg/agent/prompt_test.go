@@ -244,8 +244,8 @@ func TestContextBuilder_SuppressesToolReferencesWhenToolsUnavailable(t *testing.
 		SuppressToolUseRule: true,
 	})
 	system := messages[0]
-	if strings.Contains(system.Content, "When using tools") ||
-		strings.Contains(system.Content, "read_file tool") ||
+	if strings.Contains(system.Content, "**Act through tools**") ||
+		strings.Contains(system.Content, "use the available file reader") ||
 		strings.Contains(system.Content, "update "+workspace+"/memory/MEMORY.md") {
 		t.Fatalf("system prompt includes tool references despite tools being unavailable: %q", system.Content)
 	}
@@ -270,7 +270,7 @@ func TestContextBuilder_CustomToolAllowListSuppressesReadFileSkillInstruction(t 
 		AllowedTools:   []string{"web_search"},
 	})
 	system := messages[0]
-	if strings.Contains(system.Content, "read_file tool") {
+	if strings.Contains(system.Content, "use the available file reader") {
 		t.Fatalf("system prompt includes read_file skill instruction without read_file permission: %q", system.Content)
 	}
 	if !strings.Contains(system.Content, "<name>research</name>") {
@@ -363,7 +363,7 @@ func TestContextBuilder_SuppressesAgentDiscoveryContributorWhenToolsUnavailable(
 	})
 	system := messages[0]
 	if strings.Contains(system.Content, "Agent Discovery") ||
-		strings.Contains(system.Content, "calling spawn") {
+		strings.Contains(system.Content, "Use only the agent IDs listed here") {
 		t.Fatalf("system prompt includes agent discovery despite tools being unavailable: %q", system.Content)
 	}
 	for _, part := range system.SystemParts {
@@ -406,7 +406,7 @@ func TestContextBuilder_CustomToolAllowListSuppressesUnallowedToolContributors(t
 		"tool_search_tool_regex",
 		"MCP server `GitHub Server` is connected",
 		"Agent Discovery",
-		"calling spawn",
+		"Use only the agent IDs listed here",
 	}
 	for _, snippet := range blockedSnippets {
 		if strings.Contains(system.Content, snippet) {

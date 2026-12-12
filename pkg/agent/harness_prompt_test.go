@@ -43,8 +43,9 @@ func TestHarnessPrompt_WithPersonaCarriesNoCompetingLines(t *testing.T) {
 	}
 	for _, want := range []string{
 		"# Agent runtime (picoclaw ",
-		"**Act through tools** - To do something, call the tool that does it; never say you did what no tool confirmed.",
-		"**Be accurate** - Report only what a tool confirmed.",
+		"**Act through tools** - Use the current menu",
+		"Check each result before claiming an action succeeded.",
+		"check the existing operation before repeating any side effect",
 		"If it disagrees with the current messages or your instructions, trust those.",
 		"You are this customer's dedicated Driftwood agent.",
 	} {
@@ -110,5 +111,25 @@ func TestHookDeniedContent_SaysNotRunNotDenied(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(got), "denied") {
 		t.Fatalf("parked call reads as a denial: %q", got)
+	}
+}
+
+func TestGuidanceDoesNotTellGroupedCallersToUseRawToolNames(t *testing.T) {
+	t.Setenv("PICOCLAW_BUILTIN_SKILLS", t.TempDir())
+	workspace := t.TempDir()
+	writeTurnProfileSkill(t, workspace, "research", "---\ndescription: Find sources\n---\nRead sources.")
+	cb := NewContextBuilder(workspace).WithAgentDiscovery("main", func(string) []AgentDescriptor {
+		return []AgentDescriptor{{ID: "reviewer", Description: "Check a document"}}
+	})
+	for range 2 {
+		text := cb.BuildMessagesFromPrompt(PromptBuildRequest{CurrentMessage: "check"})[0].Content
+		for _, want := range []string{"current menu", "available file reader", "reviewer", "already loaded"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("missing %q", want)
+			}
+		}
+		if strings.Contains(text, "using the read_file tool") || strings.Contains(text, "calling spawn") {
+			t.Fatal("prompt insists on direct calls despite possible grouping")
+		}
 	}
 }

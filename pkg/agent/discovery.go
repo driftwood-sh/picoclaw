@@ -253,7 +253,7 @@ func formatAgentDiscoverySection(agents []AgentDescriptor) string {
 	header.WriteString("# Agent Discovery\n\n")
 	header.WriteString("This registry lists the peer agents this agent is permitted to spawn.\n")
 	header.WriteString(
-		"Choose a peer based on its description. Use only agent IDs listed here when calling spawn.\n\n",
+		"Choose a peer whose description fits the task. Use only the agent IDs listed here.\n\n",
 	)
 	header.WriteString("```json\n")
 	header.Write(encoded)

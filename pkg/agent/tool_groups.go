@@ -141,7 +141,18 @@ func fieldIsArray(spec map[string]any) bool {
 // name, drop misplaced arguments or let a direct call bypass the group.
 func (r toolRoutes) resolve(name string, args map[string]any) (string, map[string]any, string) {
 	if group := r.members[name]; group != "" {
-		return "", nil, fmt.Sprintf("Use the %s tool and select a listed action.", group)
+		// Route advice uses only the current visible mapping. Never forward
+		// a rejected call or replay the caller's arguments.
+		for action, fn := range r.groups[group] {
+			if fn.Name == name {
+				return "", nil, fmt.Sprintf(
+					"Nothing ran. Use %s with action %q and put the operation fields inside args. Pass {} for no inputs.",
+					group,
+					action,
+				)
+			}
+		}
+		return "", nil, "Nothing ran. Check the current tool menu."
 	}
 	actions := r.groups[name]
 	if actions == nil {
@@ -150,7 +161,8 @@ func (r toolRoutes) resolve(name string, args map[string]any) (string, map[strin
 	action, _ := args["action"].(string)
 	fn, ok := actions[action]
 	if !ok {
-		return "", nil, "Choose a listed action for " + name + "."
+		return "", nil, "Nothing ran. Choose an action for " + name + " from " +
+			strings.Join(slices.Sorted(maps.Keys(actions)), ", ") + "."
 	}
 	for key := range args {
 		if key != "action" && key != "args" {
