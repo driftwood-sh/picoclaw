@@ -147,13 +147,18 @@ func nativeMediaForCall(cfg *config.ModelConfig, provider providers.LLMProvider)
 }
 
 // applyNativeMediaOption tells the provider what the call's model takes
-// natively, and nothing to a model that takes none.
-func applyNativeMediaOption(opts map[string]any, kinds nativemedia.Kinds) {
+// natively and the agent's context window (its video reads are budgeted to
+// stay under it), and nothing to a model that takes no native media.
+func applyNativeMediaOption(opts map[string]any, kinds nativemedia.Kinds, contextWindow int) {
 	if kinds.Any() {
 		opts[nativemedia.OptionKey] = kinds.List()
+		if contextWindow > 0 {
+			opts[nativemedia.ContextWindowOption] = contextWindow
+		}
 		return
 	}
 	delete(opts, nativemedia.OptionKey)
+	delete(opts, nativemedia.ContextWindowOption)
 }
 
 // messagesForNativeMedia returns messages for one call's model: native media
@@ -171,15 +176,15 @@ func messagesForNativeMedia(
 		var notes []string
 		changed := false
 		for _, ref := range msg.Media {
-			_, kind, path, ok := nativemedia.ParseLocalRef(ref)
-			if !ok || kinds.Has(kind) {
+			local, ok := nativemedia.ParseLocalRef(ref)
+			if !ok || kinds.Has(local.Kind) {
 				kept = append(kept, ref)
 				continue
 			}
 			changed = true
 			notes = append(notes, fmt.Sprintf(
 				"[%s %s is not shown: the model answering now (%s) cannot take %s input]",
-				kind, filepath.Base(path), modelName, kind))
+				local.Kind, filepath.Base(local.Path), modelName, local.Kind))
 		}
 		if !changed {
 			continue

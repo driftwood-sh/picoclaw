@@ -31,6 +31,10 @@ func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipel
 		turnCtx = nativemedia.WithUploads(turnCtx, uploads)
 		defer closeTurnUploads(ts, uploads)
 	}
+	// Video reads share one allowance across all the calls of the turn.
+	if ts.agent != nil && ts.agent.NativeMedia.Video {
+		turnCtx = nativemedia.WithReadQuota(turnCtx, nativemedia.NewReadQuota())
+	}
 
 	al.registerActiveTurn(ts)
 	defer al.clearActiveTurn(ts)

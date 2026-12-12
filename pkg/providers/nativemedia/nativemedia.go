@@ -16,6 +16,8 @@ package nativemedia
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -31,6 +33,25 @@ const (
 // model of one call takes ([]string, e.g. ["video", "audio"]). The agent sets
 // it per fallback candidate; a provider without native media never gets it.
 const OptionKey = "native_media"
+
+// ContextWindowOption is the provider option that carries the agent's
+// context window (int) with a native-media call: video reads are budgeted to
+// keep the whole request under it, and under LongContextInputTokens.
+const ContextWindowOption = "native_media_context_window"
+
+// ContextWindowFromOptions reads ContextWindowOption, 0 when absent.
+func ContextWindowFromOptions(options map[string]any) int {
+	switch v := options[ContextWindowOption].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
 
 // Kinds is the set of media kinds a model takes natively.
 type Kinds struct {
@@ -156,35 +177,114 @@ func KindForMIME(mime string) (Kind, bool) {
 
 const localRefPrefix = "local-media:"
 
+// LocalMedia is a local video or audio file given to a model natively.
+type LocalMedia struct {
+	MIME string
+	Kind Kind
+	Path string
+	// Seconds is the file's duration, 0 when unknown. It sizes the file's
+	// token estimate (an audio file is sent whole on every call of the turn).
+	Seconds float64
+}
+
 // LocalRef names a local video or audio file in Message.Media. It never
 // leaves the process: a native-media provider replaces it with its own input
 // part, and the agent rewrites it into a text note for any other model.
-func LocalRef(mime, path string) string {
-	normalized, ok := NormalizeMIME(mime)
+func LocalRef(m LocalMedia) string {
+	mime, ok := NormalizeMIME(m.MIME)
 	if !ok {
-		normalized = strings.ToLower(strings.TrimSpace(mime))
+		mime = strings.ToLower(strings.TrimSpace(m.MIME))
 	}
-	return localRefPrefix + normalized + ";" + path
+	seconds := "0"
+	if m.Seconds > 0 {
+		seconds = strconv.FormatFloat(m.Seconds, 'f', 3, 64)
+	}
+	return localRefPrefix + mime + ";" + seconds + ";" + m.Path
 }
 
-// ParseLocalRef splits a LocalRef into its media type, kind and path.
-func ParseLocalRef(ref string) (mime string, kind Kind, path string, ok bool) {
+// ParseLocalRef reads a LocalRef.
+func ParseLocalRef(ref string) (LocalMedia, bool) {
 	rest, found := strings.CutPrefix(ref, localRefPrefix)
 	if !found {
-		return "", "", "", false
+		return LocalMedia{}, false
 	}
-	mime, path, found = strings.Cut(rest, ";")
+	mime, rest, found := strings.Cut(rest, ";")
+	if !found {
+		return LocalMedia{}, false
+	}
+	secondsText, path, found := strings.Cut(rest, ";")
 	if !found || path == "" {
-		return "", "", "", false
+		return LocalMedia{}, false
 	}
-	kind, ok = KindForMIME(mime)
+	seconds, err := strconv.ParseFloat(secondsText, 64)
+	if err != nil || seconds < 0 {
+		return LocalMedia{}, false
+	}
+	kind, ok := KindForMIME(mime)
 	if !ok {
-		return "", "", "", false
+		return LocalMedia{}, false
 	}
-	return mime, kind, path, true
+	return LocalMedia{MIME: mime, Kind: kind, Path: path, Seconds: seconds}, true
 }
 
 // IsLocalRef reports whether a Message.Media entry is a LocalRef.
 func IsLocalRef(ref string) bool {
 	return strings.HasPrefix(ref, localRefPrefix)
+}
+
+// Token costs, measured on gpt-6.3-astra on 2026-12-11 from usage.input_tokens
+// (what OpenAI bills and what its 272K long-context line counts):
+//   - audio: about 22 tokens a second (OpenAI documents 1,200 a minute);
+//   - a 768x432 video frame read on its own: 410 tokens (OpenAI documents
+//     404), about 1.22 per 32-pixel patch. Later frames like it compress to
+//     about 0.65 per patch, but a read is budgeted at the uncompressed cost.
+const (
+	AudioTokensPerSecond = 22
+	// VideoReferenceTokens is the cost of a video reference before any read.
+	VideoReferenceTokens = 32
+	frameTokensPerPatch  = 1.25
+	frameTokensOverhead  = 10
+	audioClipOverhead    = 32
+)
+
+// LongContextInputTokens is OpenAI's long-context line: a request with more
+// input tokens bills every token of it at twice the rate (gpt-6.3-astra:
+// $16 / $0.80 / $60 per 1M instead of $8 / $0.40 / $40).
+const LongContextInputTokens = 272_000
+
+// FrameTokens estimates the tokens of one video frame of the given size,
+// uncompressed (the most it can cost).
+func FrameTokens(width, height int) int {
+	patches := ((width + 31) / 32) * ((height + 31) / 32)
+	return int(math.Ceil(float64(patches)*frameTokensPerPatch)) + frameTokensOverhead
+}
+
+// AudioTokens estimates the tokens of seconds of audio.
+func AudioTokens(seconds float64) int {
+	return int(math.Ceil(seconds*AudioTokensPerSecond)) + audioClipOverhead
+}
+
+// EstimatedTokens is what the file adds to every request of the turn that
+// carries it: an audio file is sent whole (an unknown duration counts as the
+// 20-minute maximum); a video is only a reference, its reads are budgeted
+// inside the provider call that makes them.
+func (m LocalMedia) EstimatedTokens() int {
+	if m.Kind == Video {
+		return VideoReferenceTokens
+	}
+	seconds := m.Seconds
+	if seconds <= 0 {
+		seconds = MaxAudioSeconds
+	}
+	return AudioTokens(seconds)
+}
+
+// EstimateRefTokens estimates a Message.Media entry's tokens when it is a
+// LocalRef.
+func EstimateRefTokens(ref string) (int, bool) {
+	m, ok := ParseLocalRef(ref)
+	if !ok {
+		return 0, false
+	}
+	return m.EstimatedTokens(), true
 }

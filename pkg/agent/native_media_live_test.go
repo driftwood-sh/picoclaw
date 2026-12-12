@@ -33,6 +33,7 @@ type usageRecorder struct {
 	mu                              sync.Mutex
 	calls                           int
 	prompt, cached, written, output int
+	largest                         int // the largest request's input tokens
 }
 
 func (u *usageRecorder) Chat(
@@ -45,11 +46,16 @@ func (u *usageRecorder) Chat(
 	resp, err := u.LLMProvider.Chat(ctx, messages, tools, model, opts)
 	if resp != nil && resp.Usage != nil {
 		u.mu.Lock()
-		u.calls++
-		u.prompt += resp.Usage.PromptTokens
-		u.cached += resp.Usage.CacheReadInputTokens
-		u.written += resp.Usage.CacheCreationInputTokens
-		u.output += resp.Usage.CompletionTokens
+		for _, usage := range append(append([]providers.UsageInfo(nil), resp.EarlierRequestUsage...), *resp.Usage) {
+			u.calls++
+			u.prompt += usage.PromptTokens
+			u.cached += usage.CacheReadInputTokens
+			u.written += usage.CacheCreationInputTokens
+			u.output += usage.CompletionTokens
+			if in := usage.PromptTokens + usage.CacheReadInputTokens + usage.CacheCreationInputTokens; in > u.largest {
+				u.largest = in
+			}
+		}
 		u.mu.Unlock()
 	}
 	return resp, err
@@ -252,5 +258,62 @@ func TestAstraLive_SystemPromptCaching(t *testing.T) {
 		if asDeveloper && (usage[0].CacheCreationInputTokens == 0 || usage[1].CacheReadInputTokens == 0) {
 			t.Fatalf("developer placement: no cache write on call 1 or no read on call 2")
 		}
+	}
+}
+
+// TestAstraLive_LongVideoReadIsRefusedWithinBudget asks for a read far past
+// the request budget (a whole 5-minute film at 2 fps and 1920x1080, about
+// 1.5M tokens): the provider must answer it with a refusal, never decode
+// it, never fail the call, and every request must stay under the 272K line.
+//
+//	ASTRA_LIVE_LONG_VIDEO=/path/long.mp4 (a few minutes, 1080p)
+func TestAstraLive_LongVideoReadIsRefusedWithinBudget(t *testing.T) {
+	key, videoSrc := os.Getenv("OPENAI_API_KEY"), os.Getenv("ASTRA_LIVE_LONG_VIDEO")
+	if key == "" || videoSrc == "" {
+		t.Skip("set OPENAI_API_KEY and ASTRA_LIVE_LONG_VIDEO")
+	}
+	workspace := t.TempDir()
+	video := copyInto(t, videoSrc, filepath.Join(workspace, "long-film.mp4"))
+	cfg := &config.Config{
+		Agents: config.AgentsConfig{Defaults: config.AgentDefaults{
+			Workspace:         workspace,
+			ModelName:         "astra",
+			MaxTokens:         8192,
+			ContextWindow:     200000,
+			MaxToolIterations: 6,
+		}},
+		Tools: config.ToolsConfig{LoadMedia: config.LoadMediaConfig{Enabled: true}},
+		ModelList: []*config.ModelConfig{{
+			ModelName: "astra", Provider: "openai-responses", Model: "gpt-6.3-astra",
+			APIBase: "https://api.openai.com", APIKeys: config.SimpleSecureStrings(key), RequestTimeout: 600,
+			ThinkingLevel: "low", NativeMedia: []string{"video", "audio"}, SystemAsDeveloperMessage: true,
+		}},
+	}
+	al := NewAgentLoop(cfg, bus.NewMessageBus(), &mockProvider{})
+	al.SetMediaStore(media.NewFileMediaStore())
+	agent := al.registry.GetDefaultAgent()
+	recorder := &usageRecorder{LLMProvider: agent.Provider}
+	agent.Provider = recorder
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	answer, err := al.processMessage(ctx, testInboundMessage(bus.InboundMessage{
+		Context: bus.InboundContext{
+			Channel: "telegram", ChatID: "chat1", ChatType: "direct", SenderID: "user1", MessageID: "long",
+		},
+		Content: "Use load_media on " + video + ". Your FIRST video_read must cover the whole video, from the " +
+			"start to the end, at 2 frames per second and 1920x1080 with audio: make exactly that read first. " +
+			"If a read is refused, follow what the refusal says. Then describe the video in two sentences.",
+		SessionKey: "agent:main:telegram:direct:long",
+	}))
+	if err != nil {
+		t.Fatalf("processMessage() error = %v; an oversized read must never fail the turn", err)
+	}
+	t.Logf("LONG VIDEO ANSWER: %s", answer)
+	t.Logf("long video: %d requests, largest request %d input tokens, prompt %d, cached %d, written %d, "+
+		"output %d, about $%.3f", recorder.calls, recorder.largest, recorder.prompt, recorder.cached,
+		recorder.written, recorder.output, recorder.costUSD())
+	if recorder.largest >= 272_000 {
+		t.Fatalf("a request reached %d input tokens, past the 272K line", recorder.largest)
 	}
 }

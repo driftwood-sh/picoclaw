@@ -85,18 +85,81 @@ func TestNormalizeMIMEAndKind(t *testing.T) {
 }
 
 func TestLocalRefRoundTrip(t *testing.T) {
-	ref := LocalRef("audio/x-wav", "/work/a;b/clip.wav")
+	ref := LocalRef(LocalMedia{MIME: "audio/x-wav", Path: "/work/a;b/clip.wav", Seconds: 12.3456})
 	if !IsLocalRef(ref) {
 		t.Fatalf("IsLocalRef(%q) = false", ref)
 	}
-	mime, kind, path, ok := ParseLocalRef(ref)
-	if !ok || mime != "audio/wav" || kind != Audio || path != "/work/a;b/clip.wav" {
-		t.Fatalf("ParseLocalRef(%q) = %q %q %q %v", ref, mime, kind, path, ok)
+	got, ok := ParseLocalRef(ref)
+	want := LocalMedia{MIME: "audio/wav", Kind: Audio, Path: "/work/a;b/clip.wav", Seconds: 12.346}
+	if !ok || got != want {
+		t.Fatalf("ParseLocalRef(%q) = %+v, %v; want %+v", ref, got, ok, want)
 	}
-	for _, bad := range []string{"media://abc", "data:audio/wav;base64,AA", "local-media:audio/flac;/x.flac", "local-media:video/mp4;"} {
-		if _, _, _, ok := ParseLocalRef(bad); ok {
+	unknown, ok := ParseLocalRef(LocalRef(LocalMedia{MIME: "video/mp4", Path: "/v.mp4"}))
+	if !ok || unknown.Seconds != 0 || unknown.Kind != Video {
+		t.Fatalf("unknown duration = %+v, %v", unknown, ok)
+	}
+	for _, bad := range []string{
+		"media://abc", "data:audio/wav;base64,AA", "local-media:audio/flac;0;/x.flac",
+		"local-media:video/mp4;0;", "local-media:video/mp4;/x.mp4", "local-media:video/mp4;-1;/x.mp4",
+	} {
+		if _, ok := ParseLocalRef(bad); ok {
 			t.Fatalf("ParseLocalRef(%q) ok, want rejected", bad)
 		}
+	}
+}
+
+func TestTokenEstimates(t *testing.T) {
+	// Measured on gpt-6.3-astra: one 768x432 frame alone 410 tokens; audio
+	// about 22 a second. The estimates must not come in under them.
+	if got := FrameTokens(768, 432); got < 410 || got > 450 {
+		t.Fatalf("FrameTokens(768, 432) = %d, want 410-450", got)
+	}
+	if got := FrameTokens(1920, 1080); got < 2040 {
+		t.Fatalf("FrameTokens(1920, 1080) = %d, want at least one token per 32-pixel patch", got)
+	}
+	if got := AudioTokens(30); got < 22*30 {
+		t.Fatalf("AudioTokens(30) = %d, want at least %d", got, 22*30)
+	}
+	audio := LocalMedia{Kind: Audio, Seconds: 60}
+	if got := audio.EstimatedTokens(); got != AudioTokens(60) {
+		t.Fatalf("a minute of audio = %d tokens", got)
+	}
+	if got := (LocalMedia{Kind: Audio}).EstimatedTokens(); got != AudioTokens(MaxAudioSeconds) {
+		t.Fatalf("audio of unknown length = %d, want the 20-minute maximum", got)
+	}
+	if got := (LocalMedia{Kind: Video, Seconds: 600}).EstimatedTokens(); got != VideoReferenceTokens {
+		t.Fatalf("a video reference = %d tokens; its reads are budgeted by the provider", got)
+	}
+	if n, ok := EstimateRefTokens("data:image/png;base64,AA"); ok || n != 0 {
+		t.Fatal("EstimateRefTokens counted a non-native ref")
+	}
+}
+
+func TestContextWindowFromOptions(t *testing.T) {
+	for _, v := range []any{196608, int64(196608), float64(196608)} {
+		if got := ContextWindowFromOptions(map[string]any{ContextWindowOption: v}); got != 196608 {
+			t.Fatalf("ContextWindowFromOptions(%T) = %d", v, got)
+		}
+	}
+	if ContextWindowFromOptions(map[string]any{}) != 0 {
+		t.Fatal("missing option is not 0")
+	}
+}
+
+func TestReadQuotaCapsATurn(t *testing.T) {
+	q := NewReadQuota()
+	if ok, _, _ := q.Take(MaxTurnReadTokens-100, 10); !ok {
+		t.Fatal("a read within the allowance was refused")
+	}
+	if ok, left, _ := q.Take(200, 1); ok || left != 100 {
+		t.Fatalf("a read past the token allowance: ok = %v, left = %d", ok, left)
+	}
+	if ok, _, frames := q.Take(50, MaxTurnReadFrames); ok || frames != MaxTurnReadFrames-10 {
+		t.Fatalf("a read past the frame allowance: ok = %v, frames left = %d", ok, frames)
+	}
+	ctx := WithReadQuota(context.Background(), q)
+	if ReadQuotaFromContext(ctx) != q || ReadQuotaFromContext(context.Background()) != nil {
+		t.Fatal("ReadQuotaFromContext")
 	}
 }
 

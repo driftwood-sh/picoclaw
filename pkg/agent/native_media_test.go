@@ -52,7 +52,7 @@ func TestResolveMediaRefs_NativeMediaRidesInTheToolFollowUp(t *testing.T) {
 		t.Fatalf("tool message = %+v, want the path tag and no media", result[2])
 	}
 	followUp := result[4]
-	want := []string{nativemedia.LocalRef("video/mp4", videoPath), nativemedia.LocalRef("audio/mpeg", audioPath)}
+	want := []string{testLocalRef("video/mp4", videoPath), testLocalRef("audio/mpeg", audioPath)}
 	if followUp.Role != "user" || followUp.Content != "[Loaded video and audio from tool result above]" ||
 		!slices.Equal(followUp.Media, want) {
 		t.Fatalf("follow-up = %+v", followUp)
@@ -94,8 +94,8 @@ func TestResolveMediaRefs_WithoutNativeMediaKeepsTodaysBehavior(t *testing.T) {
 }
 
 func TestMessagesForNativeMedia(t *testing.T) {
-	video := nativemedia.LocalRef("video/mp4", "/ws/film.mp4")
-	audio := nativemedia.LocalRef("audio/mpeg", "/ws/call.mp3")
+	video := testLocalRef("video/mp4", "/ws/film.mp4")
+	audio := testLocalRef("audio/mpeg", "/ws/call.mp3")
 	messages := []providers.Message{
 		{Role: "user", Content: "hi"},
 		{Role: "user", Content: "[Loaded video and audio from tool result above]", Media: []string{video, audio}},
@@ -166,7 +166,7 @@ func TestNativeMediaForCall(t *testing.T) {
 }
 
 func TestMessagesContainCurrentTurnImageMedia(t *testing.T) {
-	native := []providers.Message{{Role: "user", Media: []string{nativemedia.LocalRef("video/mp4", "/a.mp4")}}}
+	native := []providers.Message{{Role: "user", Media: []string{testLocalRef("video/mp4", "/a.mp4")}}}
 	if messagesContainCurrentTurnImageMedia(native) {
 		t.Fatal("native video counted as image media")
 	}
@@ -189,6 +189,7 @@ type nativeMediaPlanner struct {
 	messages  [][]providers.Message
 	opts      []map[string]any
 	uploads   []*nativemedia.Uploads
+	quotas    []*nativemedia.ReadQuota
 	answerErr error
 	onSecond  func(ctx context.Context)
 }
@@ -211,6 +212,7 @@ func (p *nativeMediaPlanner) Chat(
 	p.messages = append(p.messages, append([]providers.Message(nil), messages...))
 	p.opts = append(p.opts, opts)
 	p.uploads = append(p.uploads, nativemedia.UploadsFromContext(ctx))
+	p.quotas = append(p.quotas, nativemedia.ReadQuotaFromContext(ctx))
 	if p.calls == 1 {
 		return &providers.LLMResponse{ToolCalls: []providers.ToolCall{{
 			ID: "call_load_media", Type: "function", Name: "load_media",
@@ -289,13 +291,25 @@ func TestAgentLoop_LoadMediaGivesTheVideoToANativeModel(t *testing.T) {
 	if got := planner.opts[1][nativemedia.OptionKey]; !slices.Equal(got.([]string), []string{"video", "audio"}) {
 		t.Fatalf("native_media option = %v", got)
 	}
+	// The agent's context window rides along, so the provider budgets the
+	// video reads to stay under it.
+	if got := planner.opts[1][nativemedia.ContextWindowOption]; got != 4096*4 {
+		t.Fatalf("context window option = %v, want %d", got, 4096*4)
+	}
 	last := planner.messages[1][len(planner.messages[1])-1]
-	if last.Content != "[Loaded video from tool result above]" ||
-		!slices.Equal(last.Media, []string{nativemedia.LocalRef("video/mp4", video)}) {
+	if last.Content != "[Loaded video from tool result above]" || len(last.Media) != 1 {
 		t.Fatalf("last message = %+v, want the video follow-up", last)
+	}
+	local, ok := nativemedia.ParseLocalRef(last.Media[0])
+	if !ok || local.Kind != nativemedia.Video || local.Path != video || local.Seconds < 0.9 || local.Seconds > 1.1 {
+		t.Fatalf("follow-up media = %+v (load_media's measured duration should ride along)", local)
 	}
 	if planner.uploads[1] == nil {
 		t.Fatal("the turn carries no upload record for an audio-capable model")
+	}
+	// Every call of the turn draws on one video read allowance.
+	if planner.quotas[0] == nil || planner.quotas[0] != planner.quotas[1] {
+		t.Fatalf("read allowance per call = %p, %p; want one for the turn", planner.quotas[0], planner.quotas[1])
 	}
 	select {
 	case id := <-deleted:
@@ -388,3 +402,115 @@ func (p *nativeMediaFallbackProvider) Chat(
 }
 
 func (p *nativeMediaFallbackProvider) GetDefaultModel() string { return "recording" }
+
+// testLocalRef is a LocalRef of unknown duration.
+func testLocalRef(mime, path string) string {
+	return nativemedia.LocalRef(nativemedia.LocalMedia{MIME: mime, Path: path})
+}
+
+func TestResolveMediaRefs_NativeRefCarriesTheMeasuredDuration(t *testing.T) {
+	store := media.NewFileMediaStore()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "call.mp3")
+	if err := os.WriteFile(path, []byte("ID3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := store.Store(path, media.MediaMeta{ContentType: "audio/mpeg", DurationSeconds: 75.5}, "test:audio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := []providers.Message{
+		{Role: "user", Content: "listen"},
+		toolResultPromptMessage("Audio loaded\n[audio: call.mp3]", "call_a", []string{ref}),
+	}
+	result := resolveMediaRefs(messages, store, config.DefaultMaxMediaSize, 0,
+		mediaTurn{nativeMedia: nativemedia.Kinds{Audio: true}})
+	local, ok := nativemedia.ParseLocalRef(result[len(result)-1].Media[0])
+	if !ok || local.Seconds != 75.5 {
+		t.Fatalf("follow-up ref = %+v, want 75.5 s", local)
+	}
+	// The follow-up's token estimate is the audio's, not a flat media guess.
+	if got, want := EstimateMessageTokens(result[len(result)-1]), nativemedia.AudioTokens(75.5); got < want {
+		t.Fatalf("EstimateMessageTokens(audio follow-up) = %d, want at least %d", got, want)
+	}
+}
+
+func TestApplyNativeMediaOption(t *testing.T) {
+	opts := map[string]any{"max_tokens": 10}
+	applyNativeMediaOption(opts, nativemedia.Kinds{Video: true}, 200000)
+	if !slices.Equal(opts[nativemedia.OptionKey].([]string), []string{"video"}) ||
+		opts[nativemedia.ContextWindowOption] != 200000 {
+		t.Fatalf("opts = %v", opts)
+	}
+	applyNativeMediaOption(opts, nativemedia.Kinds{}, 200000)
+	if _, ok := opts[nativemedia.OptionKey]; ok {
+		t.Fatalf("a model without native media kept %v", opts)
+	}
+	if _, ok := opts[nativemedia.ContextWindowOption]; ok || len(opts) != 1 {
+		t.Fatalf("a model without native media got extra options: %v", opts)
+	}
+}
+
+// earlierRequestsProvider answers with the usage of three requests, as a
+// native-media call with two video read rounds does.
+type earlierRequestsProvider struct{}
+
+func (earlierRequestsProvider) Chat(
+	context.Context, []providers.Message, []providers.ToolDefinition, string, map[string]any,
+) (*providers.LLMResponse, error) {
+	return &providers.LLMResponse{
+		Content:      "watched",
+		FinishReason: "stop",
+		Usage:        &providers.UsageInfo{PromptTokens: 300, TotalTokens: 310, CompletionTokens: 10},
+		EarlierRequestUsage: []providers.UsageInfo{
+			{PromptTokens: 100, TotalTokens: 105, CompletionTokens: 5},
+			{PromptTokens: 200, TotalTokens: 205, CompletionTokens: 5},
+		},
+	}, nil
+}
+
+func (earlierRequestsProvider) GetDefaultModel() string { return "astra" }
+
+type afterLLMRecorder struct {
+	mu        sync.Mutex
+	responses []providers.LLMResponse
+}
+
+func (h *afterLLMRecorder) BeforeLLM(
+	_ context.Context, req *LLMHookRequest,
+) (*LLMHookRequest, HookDecision, error) {
+	return req, HookDecision{Action: HookActionContinue}, nil
+}
+
+func (h *afterLLMRecorder) AfterLLM(
+	_ context.Context, resp *LLMHookResponse,
+) (*LLMHookResponse, HookDecision, error) {
+	h.mu.Lock()
+	h.responses = append(h.responses, *resp.Response)
+	h.mu.Unlock()
+	return resp, HookDecision{Action: HookActionContinue}, nil
+}
+
+func TestAgentLoop_EachModelRequestIsReportedOnItsOwn(t *testing.T) {
+	al := NewAgentLoop(nativeMediaConfig(t.TempDir()), bus.NewMessageBus(), earlierRequestsProvider{})
+	recorder := &afterLLMRecorder{}
+	if err := al.MountHook(NamedHook("usage-recorder", recorder)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := runNativeMediaTurn(t, al)
+	if err != nil || resp != "watched" {
+		t.Fatalf("processMessage() = %q, %v", resp, err)
+	}
+	if len(recorder.responses) != 3 {
+		t.Fatalf("after_llm ran %d times, want once per model request (3)", len(recorder.responses))
+	}
+	for i, want := range []int{100, 200, 300} {
+		got := recorder.responses[i]
+		if got.Usage == nil || got.Usage.PromptTokens != want {
+			t.Fatalf("after_llm %d usage = %+v, want prompt %d", i, got.Usage, want)
+		}
+	}
+	if recorder.responses[0].FinishReason != "video_read" || recorder.responses[2].Content != "watched" {
+		t.Fatalf("after_llm responses = %+v", recorder.responses)
+	}
+}

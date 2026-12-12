@@ -215,10 +215,11 @@ func (t *LoadMediaTool) Execute(ctx context.Context, args map[string]any) *ToolR
 	}
 
 	ref, err := t.mediaStore.Store(resolved, media.MediaMeta{
-		Filename:      filename,
-		ContentType:   mime,
-		Source:        "tool:load_media",
-		CleanupPolicy: media.CleanupPolicyForgetOnly,
+		Filename:        filename,
+		ContentType:     mime,
+		Source:          "tool:load_media",
+		CleanupPolicy:   media.CleanupPolicyForgetOnly,
+		DurationSeconds: meta.DurationSeconds,
 	}, fmt.Sprintf("tool:load_media:%s:%s", channel, chatID))
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("failed to register %s in media store: %v", kind, err))

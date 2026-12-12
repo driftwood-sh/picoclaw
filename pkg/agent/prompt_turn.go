@@ -226,13 +226,13 @@ func toolMediaFollowUpPromptMessage(media []string) providers.Message {
 func followUpMediaLabel(media []string) string {
 	hasImage, hasVideo, hasAudio := false, false, false
 	for _, ref := range media {
-		_, kind, _, ok := nativemedia.ParseLocalRef(ref)
+		local, ok := nativemedia.ParseLocalRef(ref)
 		switch {
 		case !ok:
 			hasImage = true
-		case kind == nativemedia.Video:
+		case local.Kind == nativemedia.Video:
 			hasVideo = true
-		case kind == nativemedia.Audio:
+		case local.Kind == nativemedia.Audio:
 			hasAudio = true
 		}
 	}

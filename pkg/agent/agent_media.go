@@ -8,11 +8,13 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"io"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/h2non/filetype"
 
@@ -194,7 +196,12 @@ func resolveMediaRefs(
 						pendingToolMedia = append(pendingToolMedia, dataURL)
 					}
 				} else if kind, ok := nativemedia.KindForMIME(mime); ok && turn.nativeMedia.Has(kind) {
-					pendingToolMedia = append(pendingToolMedia, nativemedia.LocalRef(mime, localPath))
+					pendingToolMedia = append(pendingToolMedia, nativemedia.LocalRef(nativemedia.LocalMedia{
+						MIME:    mime,
+						Kind:    kind,
+						Path:    localPath,
+						Seconds: mediaDuration(localPath, kind, meta),
+					}))
 				}
 			}
 		}
@@ -213,6 +220,23 @@ func resolveMediaRefs(
 	}
 
 	return result
+}
+
+// mediaDuration is a native audio or video file's length, for its token
+// estimate: what its producer recorded, or ffprobe's answer for audio (sent
+// whole on every call of the turn) when nothing was recorded. 0 when
+// unknown; an audio file of unknown length is then counted at the maximum.
+func mediaDuration(localPath string, kind nativemedia.Kind, meta media.MediaMeta) float64 {
+	if meta.DurationSeconds > 0 || kind != nativemedia.Audio {
+		return meta.DurationSeconds
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	probed, err := nativemedia.Probe(ctx, localPath)
+	if err != nil {
+		return 0
+	}
+	return probed.DurationSeconds
 }
 
 // encodeImageToDataURL base64-encodes an image file into a data URL.

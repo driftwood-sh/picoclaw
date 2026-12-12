@@ -173,8 +173,9 @@ func (r ReadResult) InlineBytes() int64 { return r.bytes }
 func (r ReadResult) AudioSeconds() float64 { return r.audioS }
 
 // Read limits. The API takes at most 512 MiB of inline images and audio in
-// one request, replayed reads included, and 64 MiB of decoded audio; a read
-// past the budget left is refused with a message that asks for less.
+// one request, replayed reads included, and 64 MiB of decoded audio; the
+// provider budgets each read against what is left, in tokens and bytes,
+// from its ReadPlan, before anything is decoded.
 const (
 	MaxFramesPerRead = 900
 	maxFrameSide     = 4096
@@ -182,6 +183,9 @@ const (
 	minAudioSeconds  = 0.0125
 	audioSampleRate  = 16000
 	readTimeout      = 3 * time.Minute
+	// jpegBytesPerPixel bounds a frame's JPEG size at -q:v 3: real frames
+	// measured at most 0.22 bytes a pixel, pure noise 0.65.
+	jpegBytesPerPixel = 0.5
 )
 
 // ReadError is a read the model asked for that cannot be served. Its message
@@ -195,15 +199,34 @@ func readErrorf(format string, args ...any) error {
 	return &ReadError{msg: fmt.Sprintf(format, args...)}
 }
 
-// Read serves one video_read_call from a local video with ffmpeg: frames
-// sampled at the requested rate (cropped, then resized) as JPEG data URLs in
-// increasing timestamp order, and the soundtrack of the range as one WAV
-// data URL. meta is the file's Probe result.
-func Read(ctx context.Context, path string, meta Metadata, req ReadRequest) (ReadResult, error) {
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return ReadResult{}, readErrorf("this machine cannot decode video (ffmpeg is not installed)")
+// ReadPlan is one read checked against the video and sized, before anything
+// is decoded: what it returns, and what that will cost.
+type ReadPlan struct {
+	Start, End    float64
+	FPS           float64
+	Frames        int
+	Width, Height int
+	Crop          *FrameCrop
+	Audio         bool
+	// EstimatedTokens is the read's cost at the uncompressed frame rate
+	// (see FrameTokens) plus its audio.
+	EstimatedTokens int
+	// EstimatedBytes bounds the size of the read's data URLs.
+	EstimatedBytes int64
+}
+
+// AudioSeconds is the length of the plan's audio clip, 0 without audio.
+func (p ReadPlan) AudioSeconds() float64 {
+	if !p.Audio {
+		return 0
 	}
+	return p.End - p.Start
+}
+
+// PlanRead checks a video_read_call against the video (meta is its Probe
+// result) and sizes it. The API requires the soundtrack whenever the model
+// asks for audio and the video has sound, so a plan never drops it.
+func PlanRead(meta Metadata, req ReadRequest) (ReadPlan, error) {
 	start, end := req.StartSeconds, req.EndSeconds
 	if start < 0 {
 		start = 0
@@ -212,7 +235,7 @@ func Read(ctx context.Context, path string, meta Metadata, req ReadRequest) (Rea
 		end = meta.DurationSeconds
 	}
 	if end <= start {
-		return ReadResult{}, readErrorf(
+		return ReadPlan{}, readErrorf(
 			"the range %.3f-%.3f s is empty; the video is %.3f s long", req.StartSeconds, req.EndSeconds,
 			meta.DurationSeconds)
 	}
@@ -228,13 +251,73 @@ func Read(ctx context.Context, path string, meta Metadata, req ReadRequest) (Rea
 	if wantAudio && !meta.HasAudio {
 		wantAudio = false
 		if !wantFrames {
-			return ReadResult{}, readErrorf("the video has no audio track")
+			return ReadPlan{}, readErrorf("the video has no audio track")
 		}
 	}
 	if !wantFrames && !wantAudio {
-		return ReadResult{}, readErrorf("the read asks for neither frames nor audio")
+		return ReadPlan{}, readErrorf("the read asks for neither frames nor audio")
 	}
 
+	plan := ReadPlan{Start: start, End: end, Audio: wantAudio && end-start >= minAudioSeconds}
+	if wantFrames {
+		if !meta.HasVideo {
+			return ReadPlan{}, readErrorf("the file has no video frames")
+		}
+		spec := req.Frames
+		if spec == nil || spec.FPS <= 0 {
+			return ReadPlan{}, readErrorf("frames need a positive fps")
+		}
+		plan.FPS = spec.FPS
+		plan.Frames = int(math.Ceil((end-start)*spec.FPS - 1e-9))
+		if plan.Frames < 1 {
+			plan.Frames = 1
+		}
+		if plan.Frames > MaxFramesPerRead {
+			return ReadPlan{}, readErrorf(
+				"%d frames is too many for one read (at most %d): ask for a shorter range or a lower fps",
+				plan.Frames, MaxFramesPerRead)
+		}
+		srcW, srcH := meta.Width, meta.Height
+		if c := spec.Crop; c != nil {
+			x, y := clampInt(c.X, 0, max(srcW-1, 0)), clampInt(c.Y, 0, max(srcH-1, 0))
+			w, h := clampInt(c.Width, 1, max(srcW-x, 1)), clampInt(c.Height, 1, max(srcH-y, 1))
+			plan.Crop = &FrameCrop{X: x, Y: y, Width: w, Height: h}
+			srcW, srcH = w, h
+		}
+		plan.Width, plan.Height = frameSize(spec.Size, srcW, srcH)
+		plan.EstimatedTokens += plan.Frames * FrameTokens(plan.Width, plan.Height)
+		frameBytes := int64(float64(plan.Width*plan.Height)*jpegBytesPerPixel) + 1024
+		plan.EstimatedBytes += int64(plan.Frames) * base64Len(frameBytes)
+	}
+	if plan.Audio {
+		plan.EstimatedTokens += AudioTokens(plan.AudioSeconds())
+		plan.EstimatedBytes += base64Len(int64(plan.AudioSeconds()*AudioBytesPerSecond) + 1024)
+	}
+	return plan, nil
+}
+
+func base64Len(n int64) int64 { return (n + 2) / 3 * 4 }
+
+// Read serves one video_read_call from a local video: PlanRead, then
+// ExecuteRead.
+func Read(ctx context.Context, path string, meta Metadata, req ReadRequest) (ReadResult, error) {
+	plan, err := PlanRead(meta, req)
+	if err != nil {
+		return ReadResult{}, err
+	}
+	return ExecuteRead(ctx, path, plan)
+}
+
+// ExecuteRead decodes a planned read with ffmpeg: frames sampled at the
+// plan's rate (cropped, then resized) as JPEG data URLs in increasing
+// timestamp order, and the soundtrack of the range as one WAV data URL.
+// ffmpeg runs on one thread at a lowered priority, so reading a video never
+// takes the machine from the agent's other work.
+func ExecuteRead(ctx context.Context, path string, plan ReadPlan) (ReadResult, error) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return ReadResult{}, readErrorf("this machine cannot decode video (ffmpeg is not installed)")
+	}
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	dir, err := os.MkdirTemp("", "picoclaw-video-read-*")
@@ -244,65 +327,38 @@ func Read(ctx context.Context, path string, meta Metadata, req ReadRequest) (Rea
 	defer os.RemoveAll(dir)
 
 	var result ReadResult
-	if wantFrames {
-		frames, n, err := readFrames(ctx, ffmpeg, dir, path, meta, start, end, req.Frames)
+	if plan.Frames > 0 {
+		frames, n, err := readFrames(ctx, ffmpeg, dir, path, plan)
 		if err != nil {
 			return ReadResult{}, err
 		}
 		result.Frames = frames
 		result.bytes += n
 	}
-	if wantAudio && end-start >= minAudioSeconds {
-		clip, n, err := readAudio(ctx, ffmpeg, dir, path, start, end)
+	if plan.Audio {
+		clip, n, err := readAudio(ctx, ffmpeg, dir, path, plan.Start, plan.End)
 		if err != nil {
 			return ReadResult{}, err
 		}
 		result.Audio = clip
 		result.bytes += n
-		result.audioS = end - start
+		result.audioS = plan.AudioSeconds()
 	}
 	return result, nil
 }
 
-func readFrames(
-	ctx context.Context,
-	ffmpeg, dir, path string,
-	meta Metadata,
-	start, end float64,
-	spec *FrameSpec,
-) ([]Frame, int64, error) {
-	if !meta.HasVideo {
-		return nil, 0, readErrorf("the file has no video frames")
+func readFrames(ctx context.Context, ffmpeg, dir, path string, plan ReadPlan) ([]Frame, int64, error) {
+	filters := []string{"fps=" + strconv.FormatFloat(plan.FPS, 'f', -1, 64)}
+	if c := plan.Crop; c != nil {
+		filters = append(filters, fmt.Sprintf("crop=%d:%d:%d:%d", c.Width, c.Height, c.X, c.Y))
 	}
-	if spec == nil || spec.FPS <= 0 {
-		return nil, 0, readErrorf("frames need a positive fps")
-	}
-	count := int(math.Ceil((end-start)*spec.FPS - 1e-9))
-	if count < 1 {
-		count = 1
-	}
-	if count > MaxFramesPerRead {
-		return nil, 0, readErrorf(
-			"%d frames is too many for one read (at most %d): ask for a shorter range or a lower fps",
-			count, MaxFramesPerRead)
-	}
-
-	filters := []string{"fps=" + strconv.FormatFloat(spec.FPS, 'f', -1, 64)}
-	srcW, srcH := meta.Width, meta.Height
-	if c := spec.Crop; c != nil {
-		x, y := clampInt(c.X, 0, max(srcW-1, 0)), clampInt(c.Y, 0, max(srcH-1, 0))
-		w, h := clampInt(c.Width, 1, max(srcW-x, 1)), clampInt(c.Height, 1, max(srcH-y, 1))
-		filters = append(filters, fmt.Sprintf("crop=%d:%d:%d:%d", w, h, x, y))
-		srcW, srcH = w, h
-	}
-	outW, outH := frameSize(spec.Size, srcW, srcH)
-	filters = append(filters, fmt.Sprintf("scale=%d:%d", outW, outH))
+	filters = append(filters, fmt.Sprintf("scale=%d:%d", plan.Width, plan.Height))
 
 	pattern := filepath.Join(dir, "frame-%06d.jpg")
 	if err := runFFmpeg(ctx, ffmpeg,
-		"-ss", seconds(start), "-t", seconds(end-start), "-i", path,
-		"-an", "-vf", strings.Join(filters, ","), "-frames:v", strconv.Itoa(count),
-		"-q:v", "3", pattern,
+		"-ss", seconds(plan.Start), "-t", seconds(plan.End-plan.Start), "-i", path,
+		"-an", "-vf", strings.Join(filters, ","), "-frames:v", strconv.Itoa(plan.Frames),
+		"-q:v", "3", "-threads", "1", pattern,
 	); err != nil {
 		return nil, 0, err
 	}
@@ -320,11 +376,11 @@ func readFrames(
 		}
 		url := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(data)
 		total += int64(len(url))
-		ts := math.Round((start+float64(i)/spec.FPS)*1000) / 1000
+		ts := math.Round((plan.Start+float64(i)/plan.FPS)*1000) / 1000
 		frames = append(frames, Frame{TimestampSeconds: ts, ImageURL: url})
 	}
 	if len(frames) == 0 {
-		return nil, 0, readErrorf("no frames could be decoded in %.3f-%.3f s", start, end)
+		return nil, 0, readErrorf("no frames could be decoded in %.3f-%.3f s", plan.Start, plan.End)
 	}
 	return frames, total, nil
 }
@@ -333,7 +389,7 @@ func readAudio(ctx context.Context, ffmpeg, dir, path string, start, end float64
 	out := filepath.Join(dir, "audio.wav")
 	if err := runFFmpeg(ctx, ffmpeg,
 		"-ss", seconds(start), "-t", seconds(end-start), "-i", path,
-		"-vn", "-ac", "1", "-ar", strconv.Itoa(audioSampleRate), "-c:a", "pcm_s16le", out,
+		"-vn", "-ac", "1", "-ar", strconv.Itoa(audioSampleRate), "-c:a", "pcm_s16le", "-threads", "1", out,
 	); err != nil {
 		return nil, 0, err
 	}
@@ -349,9 +405,19 @@ func readAudio(ctx context.Context, ffmpeg, dir, path string, start, end float64
 // (16 kHz mono, 16-bit), for budgeting the API's decoded-audio limit.
 const AudioBytesPerSecond = audioSampleRate * 2
 
+// ffmpegCommand runs ffmpeg on one decoding and one filtering thread, under
+// nice when the machine has it.
+func ffmpegCommand(ctx context.Context, ffmpeg string, args ...string) *exec.Cmd {
+	args = append([]string{"-nostdin", "-v", "error", "-y", "-threads", "1", "-filter_threads", "1"}, args...)
+	if nice, err := exec.LookPath("nice"); err == nil {
+		return exec.CommandContext(ctx, nice, append([]string{"-n", "10", ffmpeg}, args...)...)
+	}
+	return exec.CommandContext(ctx, ffmpeg, args...)
+}
+
 func runFFmpeg(ctx context.Context, ffmpeg string, args ...string) error {
 	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, ffmpeg, append([]string{"-nostdin", "-v", "error", "-y"}, args...)...)
+	cmd := ffmpegCommand(ctx, ffmpeg, args...)
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {

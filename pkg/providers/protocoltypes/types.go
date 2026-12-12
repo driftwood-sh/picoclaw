@@ -45,6 +45,13 @@ type LLMResponse struct {
 	// Phase is the Responses API phase of the assistant message
 	// ("commentary" before tool calls, "final_answer"), when the API sets one.
 	Phase string `json:"phase,omitempty"`
+	// EarlierRequestUsage is the usage of each request the provider made
+	// before the one that produced this response, in order (the video read
+	// rounds of a native-media call). Usage is only that last request's, so
+	// every request is reported, and priced, on its own: its size decides
+	// whether it bills at the long-context rate. The agent reports each one
+	// through the after_llm hook before this response.
+	EarlierRequestUsage []UsageInfo `json:"-"`
 }
 
 // ReasoningItem is one opaque reasoning item from the OpenAI Responses API.

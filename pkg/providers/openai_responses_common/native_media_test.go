@@ -21,9 +21,9 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestTranslateMessagesWithMedia_SendsNativeParts(t *testing.T) {
-	videoRef := nativemedia.LocalRef("video/mp4", "/ws/film.mp4")
-	audioRef := nativemedia.LocalRef("audio/mpeg", "/ws/call.mp3")
-	unplacedRef := nativemedia.LocalRef("audio/mpeg", "/ws/other.mp3")
+	videoRef := testLocalRef("video/mp4", "/ws/film.mp4")
+	audioRef := testLocalRef("audio/mpeg", "/ws/call.mp3")
+	unplacedRef := testLocalRef("audio/mpeg", "/ws/other.mp3")
 	msgs := []protocoltypes.Message{
 		{Role: "system", Content: "sys"},
 		{Role: "user", Content: "[Loaded video and audio from tool result above]", Media: []string{
@@ -262,4 +262,9 @@ func TestVideoCallOutputs(t *testing.T) {
 		`"type":"video_metadata_call_output"}` {
 		t.Fatalf("VideoCallFailure(metadata) = %s", got)
 	}
+}
+
+// testLocalRef is a LocalRef of unknown duration.
+func testLocalRef(mime, path string) string {
+	return nativemedia.LocalRef(nativemedia.LocalMedia{MIME: mime, Path: path})
 }

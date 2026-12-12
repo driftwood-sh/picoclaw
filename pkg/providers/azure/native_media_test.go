@@ -177,7 +177,7 @@ func TestChat_NativeVideoModelDeclaresVideoReadWithFunctionTools(t *testing.T) {
 
 func TestChat_ServesClientVideoReadsUntilTheModelAnswers(t *testing.T) {
 	video := mediatest.Video(t, t.TempDir(), "demo film.mp4", 2, true)
-	ref := nativemedia.LocalRef("video/mp4", video)
+	ref := testLocalRef("video/mp4", video)
 	id := videoID(video)
 
 	f, p := newFakeOpenAI(t,
@@ -251,14 +251,24 @@ func TestChat_ServesClientVideoReadsUntilTheModelAnswers(t *testing.T) {
 		}
 	}
 
-	// Usage covers every round, cache writes included, so spend is not
-	// undercounted.
-	want := protocoltypes.UsageInfo{
-		PromptTokens: 810, CacheReadInputTokens: 300, CacheCreationInputTokens: 90,
-		CompletionTokens: 9, TotalTokens: 1209,
+	// Every request is its own usage record, cache writes included: the
+	// response carries the last request's, and the earlier rounds' in order,
+	// so each is priced on its own size.
+	wantLast := protocoltypes.UsageInfo{
+		PromptTokens:         700,
+		CacheReadInputTokens: 200,
+		CompletionTokens:     3,
+		TotalTokens:          903,
 	}
-	if out.Usage == nil || *out.Usage != want {
-		t.Fatalf("usage = %+v, want %+v (the three rounds summed)", out.Usage, want)
+	if out.Usage == nil || *out.Usage != wantLast {
+		t.Fatalf("usage = %+v, want the last request's %+v", out.Usage, wantLast)
+	}
+	wantEarlier := []protocoltypes.UsageInfo{
+		{PromptTokens: 10, CacheCreationInputTokens: 90, CompletionTokens: 3, TotalTokens: 103},
+		{PromptTokens: 100, CacheReadInputTokens: 100, CompletionTokens: 3, TotalTokens: 203},
+	}
+	if asJSON(out.EarlierRequestUsage) != asJSON(wantEarlier) {
+		t.Fatalf("earlier requests = %+v, want %+v", out.EarlierRequestUsage, wantEarlier)
 	}
 }
 
@@ -278,7 +288,7 @@ func TestChat_VideoReadsBesideFunctionCallsReturnTheFunctionCalls(t *testing.T) 
 		{
 			Role:    "user",
 			Content: "[Loaded video from tool result above]",
-			Media:   []string{nativemedia.LocalRef("video/mp4", video)},
+			Media:   []string{testLocalRef("video/mp4", video)},
 		},
 	}, functionTool, "gpt-6.3-astra", nativeOpts)
 	if err != nil {
@@ -308,7 +318,7 @@ func TestChat_UnknownVideoIDGetsAnExplanation(t *testing.T) {
 		replyJSON(response(textOutput("ok"), 10, 0)),
 	)
 	if _, err := p.Chat(context.Background(), []Message{
-		{Role: "user", Content: "x", Media: []string{nativemedia.LocalRef("video/mp4", video)}},
+		{Role: "user", Content: "x", Media: []string{testLocalRef("video/mp4", video)}},
 	}, nil, "gpt-6.3-astra", nativeOpts); err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +343,7 @@ func TestChat_AudioIsUploadedReferencedAndDeletedAfterTheCall(t *testing.T) {
 		{
 			Role:    "user",
 			Content: "[Loaded audio from tool result above]",
-			Media:   []string{nativemedia.LocalRef("audio/mpeg", audio)},
+			Media:   []string{testLocalRef("audio/mpeg", audio)},
 		},
 	}, functionTool, "gpt-6.3-astra", nativeOpts)
 	if err != nil {
@@ -368,7 +378,7 @@ func TestChat_AudioUploadedOncePerTurnAndDeletedAtClose(t *testing.T) {
 	)
 	uploads := nativemedia.NewUploads()
 	ctx := nativemedia.WithUploads(context.Background(), uploads)
-	msgs := []Message{{Role: "user", Content: "x", Media: []string{nativemedia.LocalRef("audio/x-wav", audio)}}}
+	msgs := []Message{{Role: "user", Content: "x", Media: []string{testLocalRef("audio/x-wav", audio)}}}
 	for i := 0; i < 2; i++ {
 		if _, err := p.Chat(ctx, msgs, nil, "gpt-6.3-astra", nativeOpts); err != nil {
 			t.Fatal(err)
@@ -394,12 +404,12 @@ func TestChat_RejectedMediaIsRetriedAsANote(t *testing.T) {
 		t.Fatal(err)
 	}
 	f, p := newFakeOpenAI(t,
-		replyStatus(http.StatusBadRequest,
-			`{"error":{"message":"audio_too_large: decoded audio exceeds 64 MiB","type":"invalid_request_error"}}`),
+		replyStatus(http.StatusBadRequest, `{"error":{"message":"Decoded audio exceeds 64 MiB.",`+
+			`"type":"invalid_request_error","code":"audio_too_large","param":null}}`),
 		replyJSON(response(textOutput("I could not hear it."), 5, 0)),
 	)
 	out, err := p.Chat(context.Background(), []Message{
-		{Role: "user", Content: "x", Media: []string{nativemedia.LocalRef("audio/mpeg", audio)}},
+		{Role: "user", Content: "x", Media: []string{testLocalRef("audio/mpeg", audio)}},
 	}, functionTool, "gpt-6.3-astra", nativeOpts)
 	if err != nil {
 		t.Fatal(err)
@@ -409,7 +419,7 @@ func TestChat_RejectedMediaIsRetriedAsANote(t *testing.T) {
 	}
 	retry := asJSON(f.bodies[1])
 	if strings.Contains(retry, "input_audio") ||
-		!strings.Contains(retry, "audio long.mp3 could not be given to you: audio_too_large") {
+		!strings.Contains(retry, "audio long.mp3 could not be given to you: Decoded audio exceeds 64 MiB.") {
 		t.Fatalf("retry = %s", retry)
 	}
 }
@@ -421,7 +431,7 @@ func TestChat_UndeclaredKindBecomesANote(t *testing.T) {
 	}
 	f, p := newFakeOpenAI(t, replyJSON(response(textOutput("ok"), 5, 0)))
 	_, err := p.Chat(context.Background(), []Message{
-		{Role: "user", Content: "x", Media: []string{nativemedia.LocalRef("audio/mpeg", audio)}},
+		{Role: "user", Content: "x", Media: []string{testLocalRef("audio/mpeg", audio)}},
 	}, nil, "gpt-6.3-astra", map[string]any{nativemedia.OptionKey: []string{"video"}})
 	if err != nil {
 		t.Fatal(err)
@@ -483,5 +493,261 @@ func TestChat_SystemPromptPlacement(t *testing.T) {
 		f.bodies[0]["input"],
 	); got != `[{"content":"You are the agent.","role":"developer"},{"content":"hi","role":"user"}]` {
 		t.Fatalf("input = %s", got)
+	}
+}
+
+// testLocalRef is a LocalRef of unknown duration.
+func testLocalRef(mime, path string) string {
+	return nativemedia.LocalRef(nativemedia.LocalMedia{MIME: mime, Path: path})
+}
+
+// readCallReply is a response asking for one client video read.
+func readCallReply(id string, inputTokens int, read map[string]any) func(w http.ResponseWriter) {
+	call := map[string]any{
+		"type": "video_read_call", "id": "vrc", "call_id": "call_read", "execution": "client", "video_id": id,
+		"status": "completed", "compression": 0.05,
+	}
+	for k, v := range read {
+		call[k] = v
+	}
+	return replyJSON(response([]map[string]any{call}, inputTokens, 0))
+}
+
+func lastOutput(body map[string]any) string {
+	items := inputItems(body)
+	return fmt.Sprint(items[len(items)-1]["output"])
+}
+
+func TestChat_ReadPastTheTokenBudgetIsRefusedBeforeDecoding(t *testing.T) {
+	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 2, true)
+	id := videoID(video)
+	scratch := t.TempDir()
+	t.Setenv("TMPDIR", scratch) // where ExecuteRead would decode
+	f, p := newFakeOpenAI(t,
+		readCallReply(id, 1000, map[string]any{
+			"start_seconds": 0, "end_seconds": 2, "modalities": []string{"frames", "audio"},
+			"frames": map[string]any{"fps": 30, "size": map[string]any{"width": 1920, "height": 1080}},
+		}),
+		replyJSON(response(textOutput("I will read less."), 1200, 0)),
+	)
+	opts := map[string]any{
+		nativemedia.OptionKey:           []string{"video"},
+		nativemedia.ContextWindowOption: 40000,
+	}
+	out, err := p.Chat(context.Background(), []Message{
+		{Role: "user", Content: "x", Media: []string{testLocalRef("video/mp4", video)}},
+	}, functionTool, "gpt-6.3-astra", opts)
+	if err != nil {
+		t.Fatalf("Chat() error = %v; an oversized read must never fail the call", err)
+	}
+	if out.Content != "I will read less." {
+		t.Fatalf("content = %q", out.Content)
+	}
+	refusal := lastOutput(f.bodies[1])
+	for _, want := range []string{"would add about", "Ask for fewer frames", "at 1920x1080 a frame costs up to"} {
+		if !strings.Contains(refusal, want) {
+			t.Fatalf("refusal %q lacks %q", refusal, want)
+		}
+	}
+	if entries, _ := os.ReadDir(scratch); len(entries) != 0 {
+		t.Fatalf("the refused read was decoded: %d temp entries", len(entries))
+	}
+}
+
+func TestChat_ReadsStayUnderTheLongContextLine(t *testing.T) {
+	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
+	f, p := newFakeOpenAI(t,
+		// The request is already near OpenAI's 272K line, and no context
+		// window is given: the line alone bounds the reads.
+		readCallReply(videoID(video), 268000, map[string]any{
+			"start_seconds": 0, "end_seconds": 1, "modalities": []string{"frames"},
+			"frames": map[string]any{"fps": 1, "size": map[string]any{"width": 64, "height": 48}},
+		}),
+		replyJSON(response(textOutput("ok"), 268100, 0)),
+	)
+	if _, err := p.Chat(context.Background(), []Message{
+		{Role: "user", Content: "x", Media: []string{testLocalRef("video/mp4", video)}},
+	}, nil, "gpt-6.3-astra", map[string]any{nativemedia.OptionKey: []string{"video"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastOutput(f.bodies[1]); !strings.Contains(got, "No room is left") ||
+		!strings.Contains(got, "under 267904 input tokens") {
+		t.Fatalf("read near the 272K line answered with %q", got)
+	}
+}
+
+func TestChat_TurnAllowanceRefusesReads(t *testing.T) {
+	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
+	quota := nativemedia.NewReadQuota()
+	quota.Take(nativemedia.MaxTurnReadTokens-10, 0)
+	f, p := newFakeOpenAI(t,
+		readCallReply(videoID(video), 1000, map[string]any{
+			"start_seconds": 0, "end_seconds": 1, "modalities": []string{"frames"},
+			"frames": map[string]any{"fps": 1, "size": map[string]any{"width": 64, "height": 48}},
+		}),
+		replyJSON(response(textOutput("ok"), 1100, 0)),
+	)
+	ctx := nativemedia.WithReadQuota(context.Background(), quota)
+	if _, err := p.Chat(ctx, []Message{
+		{Role: "user", Content: "x", Media: []string{testLocalRef("video/mp4", video)}},
+	}, nil, "gpt-6.3-astra", nativeOpts); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastOutput(f.bodies[1]); !strings.Contains(got, "video allowance is nearly used up") {
+		t.Fatalf("read past the turn allowance answered with %q", got)
+	}
+}
+
+func TestChat_RefusedReadRoundIsSentAgainAsFailures(t *testing.T) {
+	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, true)
+	tooLong := `{"error":{"message":"Your input exceeds the context window of this model.",` +
+		`"type":"invalid_request_error","code":"context_length_exceeded","param":"input"}}`
+	f, p := newFakeOpenAI(t,
+		readCallReply(videoID(video), 1000, map[string]any{
+			"start_seconds": 0, "end_seconds": 1, "modalities": []string{"frames", "audio"},
+			"frames": map[string]any{"fps": 2, "size": map[string]any{"width": 64, "height": 48}},
+		}),
+		replyStatus(http.StatusBadRequest, tooLong),
+		replyJSON(response(textOutput("answered without that read"), 1100, 0)),
+	)
+	out, err := p.Chat(context.Background(), []Message{
+		{Role: "user", Content: "x", Media: []string{testLocalRef("video/mp4", video)}},
+	}, functionTool, "gpt-6.3-astra", nativeOpts)
+	if err != nil {
+		t.Fatalf("Chat() error = %v; a refused read round must not reach the agent as an overflow", err)
+	}
+	if out.Content != "answered without that read" || len(f.bodies) != 3 {
+		t.Fatalf("content = %q after %d requests", out.Content, len(f.bodies))
+	}
+	if got := lastOutput(f.bodies[2]); !strings.Contains(got, "could not be sent (Your input exceeds") {
+		t.Fatalf("retried round answered with %q", got)
+	}
+}
+
+func TestChat_ReadRoundRefusedTwiceAnswersWithoutTheVideo(t *testing.T) {
+	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
+	refused := `{"error":{"message":"Request too large.","type":"invalid_request_error","code":null,"param":null}}`
+	f, p := newFakeOpenAI(t,
+		readCallReply(videoID(video), 1000, map[string]any{
+			"start_seconds": 0, "end_seconds": 1, "modalities": []string{"frames"},
+			"frames": map[string]any{"fps": 1, "size": map[string]any{"width": 64, "height": 48}},
+		}),
+		replyStatus(http.StatusRequestEntityTooLarge, refused),
+		replyStatus(http.StatusBadRequest, refused),
+		replyJSON(response(textOutput("no video this time"), 900, 0)),
+	)
+	out, err := p.Chat(context.Background(), []Message{
+		{Role: "user", Content: "x", Media: []string{testLocalRef("video/mp4", video)}},
+	}, functionTool, "gpt-6.3-astra", nativeOpts)
+	if err != nil {
+		t.Fatalf("Chat() error = %v", err)
+	}
+	if out.Content != "no video this time" || len(f.bodies) != 4 {
+		t.Fatalf("content = %q after %d requests", out.Content, len(f.bodies))
+	}
+	last := asJSON(f.bodies[3])
+	if strings.Contains(last, "input_video_reference") || strings.Contains(last, "video_read_call") ||
+		!strings.Contains(last, "video clip.mp4 could not be given to you: its reads could not be sent") {
+		t.Fatalf("fallback request = %s", last)
+	}
+	// The read round that succeeded is still reported.
+	if len(out.EarlierRequestUsage) != 1 {
+		t.Fatalf("earlier requests = %+v, want the first round", out.EarlierRequestUsage)
+	}
+}
+
+func TestNativeMediaRequestRejected(t *testing.T) {
+	m := &nativeMediaRequest{native: 1, fileIDs: []string{"file-abc"}}
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{
+			"unreadable audio",
+			400,
+			`{"error":{"code":"invalid_audio_data","param":"input","message":"We couldn't read the audio input."}}`,
+			true,
+		},
+		{"audio too large", 400, `{"error":{"code":"audio_too_large","message":"x"}}`, true},
+		{"too long with media", 400, `{"error":{"code":"context_length_exceeded","message":"x"}}`, true},
+		{
+			"bad video id",
+			400,
+			`{"error":{"code":"empty_string","param":"input[0].content[0].video_id","message":"x"}}`,
+			true,
+		},
+		{"bad file id", 400, `{"error":{"code":null,"param":"input[2].content[1].file_id","message":"x"}}`, true},
+		{"expired upload", 404, `{"error":{"code":null,"message":"Files [file-abc] were not found"}}`, true},
+		{"someone else's file", 404, `{"error":{"code":null,"message":"Files [file-zzz] were not found"}}`, false},
+		{"bad reasoning replay mentioning a file", 400, `{"error":{"code":"invalid_encrypted_content",` +
+			`"message":"The encrypted content for item rs_1 could not be verified (file mismatch)."}}`, false},
+		{
+			"other 400 mentioning audio",
+			400,
+			`{"error":{"code":"invalid_value","param":"tools[0]","message":"audio tool"}}`,
+			false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := m.rejected(tt.status, []byte(tt.body)); got != tt.want {
+				t.Fatalf("rejected() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	none := &nativeMediaRequest{}
+	if none.rejected(400, []byte(`{"error":{"code":"audio_too_large"}}`)) {
+		t.Fatal("a request without native media blamed its media")
+	}
+}
+
+func TestChat_ReplayRefusalMentioningAFileStillRetriesWithoutReplay(t *testing.T) {
+	audio := filepath.Join(t.TempDir(), "call.mp3")
+	if err := os.WriteFile(audio, []byte("ID3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, p := newFakeOpenAI(t,
+		replyStatus(http.StatusBadRequest, `{"error":{"code":"invalid_encrypted_content","param":null,`+
+			`"message":"The encrypted content for item rs_1 (file-1 context) could not be verified."}}`),
+		replyJSON(response(textOutput("ok"), 5, 0)),
+	)
+	msgs := []Message{
+		{Role: "user", Content: "x", Media: []string{testLocalRef("audio/mpeg", audio)}},
+		{Role: "assistant", Content: "", ReasoningItems: []protocoltypes.ReasoningItem{
+			{ID: "rs_1", EncryptedContent: "E", Model: "gpt-6.3-astra"},
+		}, ToolCalls: []protocoltypes.ToolCall{{ID: "call_1", Name: "noop", Arguments: map[string]any{}}}},
+		{Role: "tool", Content: "done", ToolCallID: "call_1"},
+	}
+	if _, err := p.Chat(context.Background(), msgs, functionTool, "gpt-6.3-astra", nativeOpts); err != nil {
+		t.Fatal(err)
+	}
+	retry := asJSON(f.bodies[1])
+	if strings.Contains(retry, "rs_1") || !strings.Contains(retry, `"file_id":"file-1"`) {
+		t.Fatalf("retry dropped the media instead of the replay: %s", retry)
+	}
+}
+
+func TestChat_ContextOverflowWithMediaIsRetriedWithoutIt(t *testing.T) {
+	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
+	f, p := newFakeOpenAI(
+		t,
+		replyStatus(
+			http.StatusBadRequest,
+			`{"error":{"message":"Your input exceeds the context window of this model.",`+
+				`"type":"invalid_request_error","code":"context_length_exceeded","param":"input"}}`,
+		),
+		replyJSON(response(textOutput("ok"), 5, 0)),
+	)
+	if _, err := p.Chat(context.Background(), []Message{
+		{Role: "user", Content: "x", Media: []string{testLocalRef("video/mp4", video)}},
+	}, functionTool, "gpt-6.3-astra", nativeOpts); err != nil {
+		t.Fatalf("Chat() error = %v; media must not send the agent into history compaction", err)
+	}
+	retry := asJSON(f.bodies[1])
+	if strings.Contains(retry, "input_video_reference") ||
+		!strings.Contains(retry, "video clip.mp4 could not be given to you: Your input exceeds the context window") {
+		t.Fatalf("retry = %s", retry)
 	}
 }

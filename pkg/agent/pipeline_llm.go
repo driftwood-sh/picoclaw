@@ -373,7 +373,7 @@ func (p *Pipeline) CallLLM(
 			applyThinkingOption(callOpts, candidateProvider, candidateThinking, true, ts.agent.ID)
 			exec.suppressReasoning = shouldSuppressReasoningFor(candidateThinking)
 			candidateMedia := nativeMediaForCall(candidateCfg, candidateProvider)
-			applyNativeMediaOption(callOpts, candidateMedia)
+			applyNativeMediaOption(callOpts, candidateMedia, ts.agent.ContextWindow)
 			return candidateProvider.Chat(
 				ctx,
 				messagesForNativeMedia(messagesForCall, candidateMedia, candidate.Model),
@@ -437,7 +437,7 @@ func (p *Pipeline) CallLLM(
 		callOpts := exec.llmOpts
 		if frontMedia.Any() {
 			callOpts = shallowCloneLLMOptions(exec.llmOpts)
-			applyNativeMediaOption(callOpts, frontMedia)
+			applyNativeMediaOption(callOpts, frontMedia, ts.agent.ContextWindow)
 		}
 		return exec.activeProvider.Chat(
 			providerCtx,
@@ -750,6 +750,23 @@ func (p *Pipeline) CallLLM(
 				"error":     err.Error(),
 			})
 		return ControlBreak, fmt.Errorf("LLM call failed after retries: %w", err)
+	}
+
+	// Each request the provider made before the final one (a native-media
+	// call's video read rounds) is reported on its own, so its usage is
+	// recorded and priced per request. These calls are observe-only: the
+	// rounds are already spent, and a hook's decision applies to the final
+	// response below.
+	if p.Hooks != nil && exec.response != nil {
+		for i := range exec.response.EarlierRequestUsage {
+			usage := exec.response.EarlierRequestUsage[i]
+			_, _ = p.Hooks.AfterLLM(turnCtx, &LLMHookResponse{
+				Meta:     ts.eventMeta("runTurn", "turn.llm.response"),
+				Context:  cloneTurnContext(ts.turnCtx),
+				Model:    exec.llmModel,
+				Response: &providers.LLMResponse{FinishReason: "video_read", Usage: &usage},
+			})
+		}
 	}
 
 	// AfterLLM hook

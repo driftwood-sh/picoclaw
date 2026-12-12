@@ -232,28 +232,36 @@ func (p *Provider) Chat(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusBadRequest && (replayed.Replayed() || media.native > 0) {
+	// withoutMedia rebuilds the request with every video reference and audio
+	// file replaced by a note that carries reason.
+	withoutMedia := func(reason string) {
+		media.dropNative(messages, reason)
+		translate.MediaParts = media.parts
+		retryInput, _, _ := orc.Translate(messages, translate)
+		requestBody.Input = responses.ResponseNewParamsInputUnion{OfInputItemList: retryInput}
+		requestBody.Tools = buildTools(tools, options, media)
+	}
+
+	refused := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound
+	if refused && (replayed.Replayed() || media.native > 0) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		switch {
-		case media.native > 0 && mediaRejected(body):
-			// Audio or video the API will not take (too long, an unreadable
-			// file) must not fail the turn: retry once with a note in its
-			// place, so the model knows what it was not given and why.
+		case media.rejected(resp.StatusCode, body):
+			// Audio or video the API will not take (unreadable, too long, an
+			// expired upload, too large for the context) must not fail the
+			// turn: retry once with a note in its place, so the model knows
+			// what it was not given and why.
 			reason := apiErrorMessage(body)
 			logger.WarnCF("provider.responses", "API rejected native media; retrying without it",
 				map[string]any{"model": model, "media": media.native, "error": reason})
-			media.dropNative(messages, reason)
-			translate.MediaParts = media.parts
-			retryInput, _, _ := orc.Translate(messages, translate)
-			requestBody.Input = responses.ResponseNewParamsInputUnion{OfInputItemList: retryInput}
-			requestBody.Tools = buildTools(tools, options, media)
+			withoutMedia(reason)
 			retryResp, retryErr := p.send(ctx, requestURL, requestBody)
 			if retryErr != nil {
 				return nil, retryErr
 			}
 			defer retryResp.Body.Close()
 			resp = retryResp
-		case replayed.Replayed() && replayRejected(body):
+		case resp.StatusCode == http.StatusBadRequest && replayed.Replayed() && replayRejected(body):
 			// A replayed reasoning item or phase the API will not take (for
 			// example encrypted reasoning it can no longer verify) must not
 			// fail the turn: retry once with plain messages, as before replay.
@@ -287,21 +295,45 @@ func (p *Provider) Chat(
 		return nil, err
 	}
 	final := &apiResp
-	var usage *protocoltypes.UsageInfo
+	var earlier []protocoltypes.UsageInfo
 	if media.hasVideo() {
-		final, usage, err = p.serveVideoReads(ctx, requestURL, &requestBody, final, media, model)
+		withoutVideo := func(reason string) (*responses.Response, error) {
+			withoutMedia(reason)
+			return p.sendWithoutVideo(ctx, requestURL, requestBody)
+		}
+		final, earlier, err = p.serveVideoReads(ctx, requestURL, &requestBody, final, media, model, withoutVideo)
 		if err != nil {
 			return nil, err
 		}
 	}
 	out := orc.ParseResponseFromStruct(final)
-	if usage != nil {
-		out.Usage = usage
-	}
+	out.EarlierRequestUsage = earlier
 	for i := range out.ReasoningItems {
 		out.ReasoningItems[i].Model = model
 	}
 	return out, nil
+}
+
+// sendWithoutVideo sends the call's request again with its media replaced
+// by notes, after the API refused a video read round twice.
+func (p *Provider) sendWithoutVideo(
+	ctx context.Context,
+	requestURL string,
+	requestBody responses.ResponseNewParams,
+) (*responses.Response, error) {
+	resp, err := p.send(ctx, requestURL, requestBody)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, common.HandleErrorResponse(resp, p.apiBase)
+	}
+	var apiResp responses.Response
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		return nil, err
+	}
+	return &apiResp, nil
 }
 
 // maxErrorBodyBytes bounds how much of an error body is read to classify it.

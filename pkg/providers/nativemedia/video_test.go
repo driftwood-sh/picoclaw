@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image/jpeg"
 	"math"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -181,4 +182,58 @@ func jpegSize(t *testing.T, dataURL string) (int, int) {
 		t.Fatalf("frame is not a JPEG: %v", err)
 	}
 	return cfg.Width, cfg.Height
+}
+
+func TestPlanReadSizesAReadWithoutDecoding(t *testing.T) {
+	meta := Metadata{DurationSeconds: 600, Width: 1920, Height: 1080, SourceFPS: 30, HasAudio: true, HasVideo: true}
+	// A whole 10-minute film at 1.5 fps, full size, with its sound: the plan
+	// prices it before anything runs (no file is needed).
+	plan, err := PlanRead(meta, ReadRequest{
+		StartSeconds: 0, EndSeconds: 600, Modalities: []string{"frames", "audio"},
+		Frames: &FrameSpec{FPS: 1.5, Size: &FrameSize{Width: 1920, Height: 1080}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Frames != 900 || plan.Width != 1920 || !plan.Audio || plan.AudioSeconds() != 600 {
+		t.Fatalf("plan = %+v", plan)
+	}
+	wantTokens := 900*FrameTokens(1920, 1080) + AudioTokens(600)
+	if plan.EstimatedTokens != wantTokens || plan.EstimatedTokens < 2_000_000 {
+		t.Fatalf("EstimatedTokens = %d, want %d", plan.EstimatedTokens, wantTokens)
+	}
+	if plan.EstimatedBytes < 900*1920*1080/4 {
+		t.Fatalf("EstimatedBytes = %d is below a plausible JPEG size", plan.EstimatedBytes)
+	}
+
+	// A crop is clamped to the source and sizes the frames.
+	plan, err = PlanRead(meta, ReadRequest{
+		StartSeconds: 10, EndSeconds: 12, Modalities: []string{"frames"},
+		Frames: &FrameSpec{FPS: 12, Crop: &FrameCrop{X: 1800, Y: 1000, Width: 500, Height: 500}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Frames != 24 || plan.Crop.Width != 120 || plan.Crop.Height != 80 || plan.Audio {
+		t.Fatalf("cropped plan = %+v crop %+v", plan, plan.Crop)
+	}
+
+	if _, err := PlanRead(meta, ReadRequest{
+		StartSeconds: 0, EndSeconds: 600, Modalities: []string{"frames"}, Frames: &FrameSpec{FPS: 2},
+	}); err == nil || !strings.Contains(err.Error(), "too many") {
+		t.Fatalf("1200 frames planned: %v", err)
+	}
+}
+
+func TestFFmpegRunsOnOneThreadAtLowPriority(t *testing.T) {
+	cmd := ffmpegCommand(context.Background(), "/usr/bin/ffmpeg", "-i", "in.mp4", "out.jpg")
+	args := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"-threads 1", "-filter_threads 1", "-nostdin"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("ffmpeg args %q lack %q", args, want)
+		}
+	}
+	if _, err := exec.LookPath("nice"); err == nil && !strings.Contains(args, "nice -n 10 /usr/bin/ffmpeg") {
+		t.Fatalf("ffmpeg does not run under nice: %q", args)
+	}
 }
