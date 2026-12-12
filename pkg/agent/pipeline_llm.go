@@ -243,6 +243,10 @@ func (p *Pipeline) CallLLM(
 
 	exec.llmModel = exec.activeModel
 
+	// Project only the definitions left by the registry, turn profile and
+	// native search selection. Keep this exact call's routes for dispatch.
+	exec.providerToolDefs, exec.toolRoutes = groupTools(exec.providerToolDefs, ts.agent.toolGroups)
+
 	// BeforeLLM hook
 	if p.Hooks != nil {
 		llmReq, decision := p.Hooks.BeforeLLM(turnCtx, &LLMHookRequest{
@@ -260,7 +264,11 @@ func (p *Pipeline) CallLLM(
 				prevModel := exec.llmModel
 				exec.llmModel = llmReq.Model
 				exec.callMessages = llmReq.Messages
-				exec.providerToolDefs = filterToolsByTurnProfile(llmReq.Tools, ts.profile)
+				// HookManager preserves the original definitions. Refiltering
+				// groups by raw names would drop every allowed grouped action.
+				if len(exec.toolRoutes.groups) == 0 {
+					exec.providerToolDefs = filterToolsByTurnProfile(llmReq.Tools, ts.profile)
+				}
 				exec.llmOpts = llmReq.Options
 				nativeSearchAllowed := exec.useNativeSearch &&
 					turnProfileToolAllowed(ts.profile, "web_search")

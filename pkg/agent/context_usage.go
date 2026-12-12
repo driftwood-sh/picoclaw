@@ -45,7 +45,8 @@ func computeContextUsage(agent *AgentInstance, sessionKey string) *bus.ContextUs
 	// Tool definition tokens
 	toolTokens := 0
 	if agent.Tools != nil {
-		toolTokens = EstimateToolDefsTokens(agent.Tools.ToProviderDefs())
+		defs, _ := groupTools(agent.Tools.ToProviderDefs(), agent.toolGroups)
+		toolTokens = EstimateToolDefsTokens(defs)
 	}
 
 	// Used = history + system (includes summary) + tools

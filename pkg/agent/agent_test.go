@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	_ "image/png" // Register the decoder for the load_image PNG fixtures, as in the CLI binary.
 	"maps"
 	"net/http"
 	"net/http/httptest"
