@@ -81,6 +81,15 @@ type NativeSearchCapable interface {
 	SupportsNativeSearch() bool
 }
 
+// NativeMediaCapable is an optional interface for providers that can give a
+// model video and audio as native input (the OpenAI Responses provider:
+// client-executed video_read and input_audio). A model gets native media only
+// when its model entry declares native_media AND its provider reports true;
+// the agent rewrites native media into a text note for any other model.
+type NativeMediaCapable interface {
+	SupportsNativeMedia() bool
+}
+
 // FailoverReason classifies why an LLM request failed for fallback decisions.
 type FailoverReason string
 

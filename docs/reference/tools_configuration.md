@@ -617,6 +617,24 @@ The skills tool configures skill discovery and installation via registries like 
 }
 ```
 
+## Load Media Tool
+
+`load_media` gives a model that takes video or audio natively (model entry `native_media`, see [providers](../guides/providers.md#native-video-and-audio)) a local video or audio file. It is registered only for an agent whose model declares `native_media`.
+
+| Config | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | bool | `true` | Register the tool for agents whose model declares `native_media` |
+| `max_video_bytes` | int | `1073741824` | Largest MP4 the agent may load (1 GiB) |
+| `max_audio_bytes` | int | `104857600` | Largest audio file (100 MiB, OpenAI's upload limit, which is also the ceiling) |
+
+```json
+{
+  "tools": {
+    "load_media": { "enabled": true, "max_video_bytes": 536870912 }
+  }
+}
+```
+
 ## Environment Variables
 
 All configuration options can be overridden via environment variables with the format `PICOCLAW_TOOLS_<SECTION>_<KEY>`:

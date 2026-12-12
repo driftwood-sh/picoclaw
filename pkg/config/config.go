@@ -19,6 +19,7 @@ import (
 	"github.com/sipeed/picoclaw/pkg/fileutil"
 	"github.com/sipeed/picoclaw/pkg/logger"
 	providercommon "github.com/sipeed/picoclaw/pkg/providers/common"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 )
 
 // rrCounter is a global counter for round-robin load balancing across models.
@@ -841,6 +842,20 @@ type ModelConfig struct {
 	ExtraBody           map[string]any       `json:"extra_body,omitempty"`            // Additional fields to inject into request body
 	CustomHeaders       map[string]string    `json:"custom_headers,omitempty"`        // Additional headers to inject into every HTTP request
 
+	// NativeMedia lists the media this model takes as native input: "video",
+	// "audio" or both (OpenAI gpt-6.3-astra over the openai-responses
+	// protocol). An agent whose model declares it gets the load_media tool,
+	// and video and audio from tool results reach the model natively instead
+	// of as file paths. Empty keeps today's behavior.
+	NativeMedia []string `json:"native_media,omitempty"`
+	// SystemAsDeveloperMessage sends the system prompt as a developer message
+	// at the start of the input instead of the Responses API's top-level
+	// instructions (openai-responses and azure). Set it for gpt-6.2-sol and
+	// gpt-6.3-astra: they never cache instructions, so the whole system
+	// prompt bills uncached on every call; a leading developer message is
+	// cached. Older OpenAI models cache both, and keep instructions.
+	SystemAsDeveloperMessage bool `json:"system_as_developer_message,omitempty"`
+
 	APIKeys SecureStrings `json:"api_keys,omitzero" yaml:"api_keys,omitempty"` // API authentication keys (multiple keys for failover)
 
 	// Enabled indicates whether this model entry is active. When omitted in
@@ -877,6 +892,9 @@ func (c *ModelConfig) Validate() error {
 		return fmt.Errorf("model is required")
 	}
 	if _, err := providercommon.NormalizeToolSchemaTransform(c.ToolSchemaTransform); err != nil {
+		return err
+	}
+	if _, err := nativemedia.ParseKinds(c.NativeMedia); err != nil {
 		return err
 	}
 
@@ -1146,6 +1164,19 @@ type MediaCleanupConfig struct {
 	Interval   int `                                    json:"interval_minutes" env:"PICOCLAW_MEDIA_CLEANUP_INTERVAL"`
 }
 
+// LoadMediaConfig configures load_media, the tool that gives a model
+// with native_media a local video or audio file. It is registered only for
+// an agent whose model declares native_media.
+type LoadMediaConfig struct {
+	Enabled bool `json:"enabled" yaml:"-" env:"ENABLED"`
+	// MaxVideoBytes caps the size of a video (default 1 GiB). The video is
+	// read from the local file, frames and soundtrack on request.
+	MaxVideoBytes int64 `json:"max_video_bytes,omitempty" yaml:"-" env:"MAX_VIDEO_BYTES"`
+	// MaxAudioBytes caps the size of an audio file (default and ceiling:
+	// OpenAI's 100 MiB upload limit).
+	MaxAudioBytes int64 `json:"max_audio_bytes,omitempty" yaml:"-" env:"MAX_AUDIO_BYTES"`
+}
+
 type ReadFileToolConfig struct {
 	Enabled         bool   `json:"enabled"`
 	Mode            string `json:"mode"`
@@ -1192,6 +1223,7 @@ type ToolsConfig struct {
 	InstallSkill    ToolConfig         `json:"install_skill"     yaml:"-"                                                       envPrefix:"PICOCLAW_TOOLS_INSTALL_SKILL_"`
 	ListDir         ToolConfig         `json:"list_dir"          yaml:"-"                                                       envPrefix:"PICOCLAW_TOOLS_LIST_DIR_"`
 	LoadImage       ToolConfig         `json:"load_image"        yaml:"-"                                                       envPrefix:"PICOCLAW_TOOLS_LOAD_IMAGE_"`
+	LoadMedia       LoadMediaConfig    `json:"load_media"        yaml:"-"                                                       envPrefix:"PICOCLAW_TOOLS_LOAD_MEDIA_"`
 	Message         MessageToolsConfig `json:"message"           yaml:"-"`
 	Reaction        ToolConfig         `json:"reaction"          yaml:"-"                                                       envPrefix:"PICOCLAW_TOOLS_REACTION_"`
 	ReadFile        ReadFileToolConfig `json:"read_file"         yaml:"-"                                                       envPrefix:"PICOCLAW_TOOLS_READ_FILE_"`
@@ -1948,6 +1980,8 @@ func (t *ToolsConfig) IsToolEnabled(name string) bool {
 		return t.ListDir.Enabled
 	case "load_image":
 		return t.LoadImage.Enabled
+	case "load_media":
+		return t.LoadMedia.Enabled
 	case "message":
 		return t.Message.Enabled
 	case "reaction":

@@ -8,17 +8,20 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"io"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/h2non/filetype"
 
 	"github.com/sipeed/picoclaw/pkg/logger"
 	"github.com/sipeed/picoclaw/pkg/media"
 	"github.com/sipeed/picoclaw/pkg/providers"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 )
 
 // genericPlaceholderRegex matches generic media placeholders emitted by various
@@ -31,18 +34,25 @@ var (
 	filePlaceholderRegex  = regexp.MustCompile(`\[file(:\s+[^\]]*)?\]`)
 )
 
-// turnLogIDs names the turn a media resolution belongs to. It only labels the
-// record written when a turn-start index is out of range.
-type turnLogIDs struct {
-	sessionKey string
-	turnID     string
+// mediaTurn is the turn a media resolution belongs to: its ids label the
+// record written when a turn-start index is out of range, and nativeMedia is
+// what the agent's model takes natively (video and audio from this turn's
+// tool results are given to it, not just their paths).
+type mediaTurn struct {
+	sessionKey  string
+	turnID      string
+	nativeMedia nativemedia.Kinds
 }
 
-func (ts *turnState) mediaLogIDs() turnLogIDs {
+func (ts *turnState) mediaTurn() mediaTurn {
 	if ts == nil {
-		return turnLogIDs{}
+		return mediaTurn{}
 	}
-	return turnLogIDs{sessionKey: ts.sessionKey, turnID: ts.turnID}
+	turn := mediaTurn{sessionKey: ts.sessionKey, turnID: ts.turnID}
+	if ts.agent != nil {
+		turn.nativeMedia = ts.agent.NativeMedia
+	}
+	return turn
 }
 
 func normalizeCurrentTurnStart(messages []providers.Message, currentTurnStart int) int {
@@ -65,7 +75,7 @@ func normalizeCurrentTurnStart(messages []providers.Message, currentTurnStart in
 func warnCurrentTurnStartClamped(
 	messages []providers.Message,
 	currentTurnStart, clamped int,
-	ids turnLogIDs,
+	ids mediaTurn,
 ) {
 	toolMediaMessages := 0
 	for _, m := range messages {
@@ -94,48 +104,51 @@ func currentTurnMessages(messages []providers.Message, currentTurnStart int) []p
 // For tool messages: images are base64-encoded and appended as a synthetic
 // user message only after the contiguous tool-message block ends, so we don't
 // break the tool-results-must-immediately-follow-assistant constraint that
-// LLM APIs enforce.
+// LLM APIs enforce. When the turn's model takes video or audio natively
+// (turn.nativeMedia), a video or audio file it takes rides in the same
+// follow-up as a native media LocalRef (the provider gives the model the
+// file itself).
 // Only tool messages from the current turn may emit the synthetic user
 // follow-up; historical tool results stay as plain path-tagged history.
-// Non-image files always get path tags regardless of role.
+// Other files always get path tags regardless of role.
 // Returns a new slice; original messages are not mutated.
-// ids is optional: when given, it labels the warning logged if
-// currentTurnStart is out of range.
+// turn is optional: its ids label the warning logged if currentTurnStart is
+// out of range, and without it no video or audio is given natively.
 func resolveMediaRefs(
 	messages []providers.Message,
 	store media.MediaStore,
 	maxSize int,
 	currentTurnStart int,
-	ids ...turnLogIDs,
+	turns ...mediaTurn,
 ) []providers.Message {
 	if store == nil {
 		return messages
 	}
+	var turn mediaTurn
+	if len(turns) > 0 {
+		turn = turns[0]
+	}
 	if clamped := normalizeCurrentTurnStart(messages, currentTurnStart); clamped != currentTurnStart {
-		var turn turnLogIDs
-		if len(ids) > 0 {
-			turn = ids[0]
-		}
 		warnCurrentTurnStartClamped(messages, currentTurnStart, clamped, turn)
 		currentTurnStart = clamped
 	}
 
 	result := make([]providers.Message, 0, len(messages))
-	var pendingToolImages []string
+	var pendingToolMedia []string
 
 	for idx, m := range messages {
-		// When leaving a tool-message block, flush any accumulated images
+		// When leaving a tool-message block, flush any accumulated media
 		// as a synthetic user message.
-		if m.Role != "tool" && len(pendingToolImages) > 0 {
-			result = append(result, toolImageFollowUpPromptMessage(pendingToolImages))
-			pendingToolImages = nil
+		if m.Role != "tool" && len(pendingToolMedia) > 0 {
+			result = append(result, toolMediaFollowUpPromptMessage(pendingToolMedia))
+			pendingToolMedia = nil
 		}
 
 		if len(m.Media) == 0 {
 			result = append(result, m)
-			if idx == len(messages)-1 && len(pendingToolImages) > 0 {
-				result = append(result, toolImageFollowUpPromptMessage(pendingToolImages))
-				pendingToolImages = nil
+			if idx == len(messages)-1 && len(pendingToolMedia) > 0 {
+				result = append(result, toolMediaFollowUpPromptMessage(pendingToolMedia))
+				pendingToolMedia = nil
 			}
 			continue
 		}
@@ -176,10 +189,19 @@ func resolveMediaRefs(
 			mime := detectMIME(localPath, meta)
 			pathTags = append(pathTags, buildPathTag(mime, localPath))
 
-			if m.Role == "tool" && idx >= currentTurnStart && strings.HasPrefix(mime, "image/") {
-				dataURL := encodeImageToDataURL(localPath, mime, info, maxSize)
-				if dataURL != "" {
-					pendingToolImages = append(pendingToolImages, dataURL)
+			if m.Role == "tool" && idx >= currentTurnStart {
+				if strings.HasPrefix(mime, "image/") {
+					dataURL := encodeImageToDataURL(localPath, mime, info, maxSize)
+					if dataURL != "" {
+						pendingToolMedia = append(pendingToolMedia, dataURL)
+					}
+				} else if kind, ok := nativemedia.KindForMIME(mime); ok && turn.nativeMedia.Has(kind) {
+					pendingToolMedia = append(pendingToolMedia, nativemedia.LocalRef(nativemedia.LocalMedia{
+						MIME:    mime,
+						Kind:    kind,
+						Path:    localPath,
+						Seconds: mediaDuration(localPath, kind, meta),
+					}))
 				}
 			}
 		}
@@ -190,14 +212,31 @@ func resolveMediaRefs(
 		}
 		result = append(result, msg)
 
-		// If this is the last message and we have pending images, flush them.
-		if idx == len(messages)-1 && len(pendingToolImages) > 0 {
-			result = append(result, toolImageFollowUpPromptMessage(pendingToolImages))
-			pendingToolImages = nil
+		// If this is the last message and we have pending media, flush them.
+		if idx == len(messages)-1 && len(pendingToolMedia) > 0 {
+			result = append(result, toolMediaFollowUpPromptMessage(pendingToolMedia))
+			pendingToolMedia = nil
 		}
 	}
 
 	return result
+}
+
+// mediaDuration is a native audio or video file's length, for its token
+// estimate: what its producer recorded, or ffprobe's answer for audio (sent
+// whole on every call of the turn) when nothing was recorded. 0 when
+// unknown; an audio file of unknown length is then counted at the maximum.
+func mediaDuration(localPath string, kind nativemedia.Kind, meta media.MediaMeta) float64 {
+	if meta.DurationSeconds > 0 || kind != nativemedia.Audio {
+		return meta.DurationSeconds
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	probed, err := nativemedia.Probe(ctx, localPath)
+	if err != nil {
+		return 0
+	}
+	return probed.DurationSeconds
 }
 
 // encodeImageToDataURL base64-encodes an image file into a data URL.

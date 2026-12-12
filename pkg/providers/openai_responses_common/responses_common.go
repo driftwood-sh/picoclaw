@@ -11,6 +11,7 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 
 	"github.com/sipeed/picoclaw/pkg/providers/common"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 	"github.com/sipeed/picoclaw/pkg/providers/protocoltypes"
 )
 
@@ -20,7 +21,7 @@ import (
 // Supports multipart media (images, audio). It replays no reasoning items and
 // no message phase; see TranslateMessagesForModel.
 func TranslateMessages(messages []protocoltypes.Message) (input responses.ResponseInputParam, instructions string) {
-	input, instructions, _ = translateMessages(messages, nil)
+	input, instructions, _ = Translate(messages, TranslateOptions{})
 	return input, instructions
 }
 
@@ -34,10 +35,6 @@ type ReplayStats struct {
 // Replayed reports whether anything beyond plain messages was sent.
 func (s ReplayStats) Replayed() bool {
 	return s.ReasoningItems > 0 || s.Phases > 0
-}
-
-type replayOptions struct {
-	model string
 }
 
 // TranslateMessagesForModel is TranslateMessages for a stateless
@@ -54,18 +51,64 @@ func TranslateMessagesForModel(
 	messages []protocoltypes.Message,
 	model string,
 ) (input responses.ResponseInputParam, instructions string, stats ReplayStats) {
-	return translateMessages(messages, &replayOptions{model: model})
+	return Translate(messages, TranslateOptions{ReplayModel: model})
+}
+
+// TranslateOptions are the choices Translate makes beyond the messages.
+type TranslateOptions struct {
+	// ReplayModel replays the reasoning items and phases this model produced
+	// (TranslateMessagesForModel); empty replays nothing.
+	ReplayModel string
+	// MediaParts sends each native media LocalRef as its part; a LocalRef
+	// without one is left out.
+	MediaParts NativeMediaParts
+	// SystemAsDeveloper sends the system prompt as a developer message at
+	// its place in the input (first) instead of in the top-level
+	// instructions. GPT-6.2 Sol and GPT-6.3 Astra never cache instructions
+	// (two identical calls: no cache write, no cache read), while a leading
+	// developer message is part of the cached prefix.
+	SystemAsDeveloper bool
+}
+
+// Translate converts messages to Responses API input with opts; it is
+// TranslateMessages and TranslateMessagesForModel with every choice named.
+func Translate(
+	messages []protocoltypes.Message,
+	opts TranslateOptions,
+) (input responses.ResponseInputParam, instructions string, stats ReplayStats) {
+	var replay *replayOptions
+	if opts.ReplayModel != "" {
+		replay = &replayOptions{model: opts.ReplayModel}
+	}
+	return translateMessages(messages, replay, opts.MediaParts, opts.SystemAsDeveloper)
+}
+
+type replayOptions struct {
+	model string
 }
 
 func translateMessages(
 	messages []protocoltypes.Message,
 	replay *replayOptions,
+	parts NativeMediaParts,
+	systemAsDeveloper bool,
 ) (input responses.ResponseInputParam, instructions string, stats ReplayStats) {
 	input = make(responses.ResponseInputParam, 0, len(messages))
 
 	for _, msg := range messages {
 		switch msg.Role {
 		case "system":
+			if systemAsDeveloper {
+				if msg.Content != "" {
+					input = append(input, responses.ResponseInputItemUnionParam{
+						OfMessage: &responses.EasyInputMessageParam{
+							Role:    responses.EasyInputMessageRoleDeveloper,
+							Content: responses.EasyInputMessageContentUnionParam{OfString: openai.Opt(msg.Content)},
+						},
+					})
+				}
+				continue
+			}
 			instructions = msg.Content
 		case "user":
 			if msg.ToolCallID != "" {
@@ -78,7 +121,7 @@ func translateMessages(
 					},
 				})
 			} else if len(msg.Media) > 0 {
-				content := BuildMultipartContent(msg.Content, msg.Media)
+				content := buildMultipartContent(msg.Content, msg.Media, parts)
 				input = append(input, responses.ResponseInputItemUnionParam{
 					OfInputMessage: &responses.ResponseInputItemMessageParam{
 						Role:    "user",
@@ -174,6 +217,16 @@ func reasoningInputItem(item protocoltypes.ReasoningItem) responses.ResponseInpu
 // BuildMultipartContent constructs a ResponseInputMessageContentListParam from
 // text content and media URLs (data:image/... and data:audio/... URIs).
 func BuildMultipartContent(text string, media []string) responses.ResponseInputMessageContentListParam {
+	return buildMultipartContent(text, media, nil)
+}
+
+// buildMultipartContent is BuildMultipartContent that also sends each native
+// media LocalRef as its entry in native (left out when it has none).
+func buildMultipartContent(
+	text string,
+	media []string,
+	native NativeMediaParts,
+) responses.ResponseInputMessageContentListParam {
 	parts := make(responses.ResponseInputMessageContentListParam, 0, 1+len(media))
 
 	if text != "" {
@@ -185,6 +238,12 @@ func BuildMultipartContent(text string, media []string) responses.ResponseInputM
 	}
 
 	for _, mediaURL := range media {
+		if nativemedia.IsLocalRef(mediaURL) {
+			if part, ok := native[mediaURL]; ok {
+				parts = append(parts, part)
+			}
+			continue
+		}
 		if strings.HasPrefix(mediaURL, "data:image/") {
 			parts = append(parts, responses.ResponseInputContentUnionParam{
 				OfInputImage: &responses.ResponseInputImageParam{
@@ -363,18 +422,7 @@ func parseResponse(apiResp *responses.Response) *protocoltypes.LLMResponse {
 		finishReason = "canceled"
 	}
 
-	var usage *protocoltypes.UsageInfo
-	if apiResp.Usage.TotalTokens > 0 {
-		// OpenAI's input_tokens INCLUDES cache reads; UsageInfo.PromptTokens
-		// excludes them (Anthropic convention), so split the cached share out.
-		cached := int(apiResp.Usage.InputTokensDetails.CachedTokens)
-		usage = &protocoltypes.UsageInfo{
-			PromptTokens:         int(apiResp.Usage.InputTokens) - cached,
-			CompletionTokens:     int(apiResp.Usage.OutputTokens),
-			TotalTokens:          int(apiResp.Usage.TotalTokens),
-			CacheReadInputTokens: cached,
-		}
-	}
+	usage := ResponseUsage(apiResp)
 
 	return &protocoltypes.LLMResponse{
 		Content:          content.String(),
@@ -385,6 +433,62 @@ func parseResponse(apiResp *responses.Response) *protocoltypes.LLMResponse {
 		ReasoningItems:   reasoningItems,
 		Phase:            phase,
 	}
+}
+
+// ResponseUsage converts a response's usage to UsageInfo, or nil when the
+// response reports none. OpenAI's input_tokens INCLUDES the tokens read from
+// the cache (cached_tokens) and the tokens written to it (cache_write_tokens);
+// UsageInfo.PromptTokens excludes both (Anthropic convention: the prompt is
+// PromptTokens + CacheReadInputTokens + CacheCreationInputTokens), so both
+// are split out. Cache writes bill at their own rate (gpt-6.3-astra: $10 per
+// 1M against $8 uncached), so they must not hide in PromptTokens.
+func ResponseUsage(apiResp *responses.Response) *protocoltypes.UsageInfo {
+	if apiResp == nil || apiResp.Usage.TotalTokens <= 0 {
+		return nil
+	}
+	cached := int(apiResp.Usage.InputTokensDetails.CachedTokens)
+	written := cacheWriteTokens(apiResp.Usage.InputTokensDetails)
+	return &protocoltypes.UsageInfo{
+		PromptTokens:             int(apiResp.Usage.InputTokens) - cached - written,
+		CompletionTokens:         int(apiResp.Usage.OutputTokens),
+		TotalTokens:              int(apiResp.Usage.TotalTokens),
+		CacheReadInputTokens:     cached,
+		CacheCreationInputTokens: written,
+	}
+}
+
+// AddUsage adds b's counts to a; either may be nil.
+func AddUsage(a, b *protocoltypes.UsageInfo) *protocoltypes.UsageInfo {
+	if b == nil {
+		return a
+	}
+	if a == nil {
+		sum := *b
+		return &sum
+	}
+	sum := *a
+	sum.PromptTokens += b.PromptTokens
+	sum.CompletionTokens += b.CompletionTokens
+	sum.TotalTokens += b.TotalTokens
+	sum.CacheReadInputTokens += b.CacheReadInputTokens
+	sum.CacheCreationInputTokens += b.CacheCreationInputTokens
+	return &sum
+}
+
+// cacheWriteTokens reads input_tokens_details.cache_write_tokens, which the
+// SDK in use has no typed field for.
+func cacheWriteTokens(details responses.ResponseUsageInputTokensDetails) int {
+	raw := details.RawJSON()
+	if raw == "" || !strings.Contains(raw, `"cache_write_tokens"`) {
+		return 0
+	}
+	var withWrites struct {
+		CacheWriteTokens int `json:"cache_write_tokens"`
+	}
+	if err := json.Unmarshal([]byte(raw), &withWrites); err != nil || withWrites.CacheWriteTokens < 0 {
+		return 0
+	}
+	return withWrites.CacheWriteTokens
 }
 
 // outputItemPhase reads the "phase" of an output message item. The SDK

@@ -193,7 +193,7 @@ func (p *Pipeline) CallLLM(
 			p.MediaStore,
 			maxMediaSize,
 			exec.currentTurnStart,
-			ts.mediaLogIDs(),
+			ts.mediaTurn(),
 		)
 	}
 
@@ -333,12 +333,15 @@ func (p *Pipeline) CallLLM(
 		al.activeRequestsInc()
 		defer al.activeRequestsDec()
 
+		// The front candidate's native media decide what the streaming and
+		// direct paths send; each fallback candidate decides its own below.
+		frontMedia := nativeMediaForCall(exec.activeModelConfig, exec.activeProvider)
 		if response, handled, streamErr := p.tryConfiguredStreamingLLM(
 			providerCtx,
 			ts,
 			exec,
-			messagesForCall,
-			toolDefsForCall,
+			messagesForNativeMedia(messagesForCall, frontMedia, exec.llmModel),
+			toolsForNativeMedia(toolDefsForCall, frontMedia),
 		); handled {
 			return response, streamErr
 		}
@@ -369,7 +372,15 @@ func (p *Pipeline) CallLLM(
 			candidateThinking := thinkingSettingsFromModelConfig(candidateCfg)
 			applyThinkingOption(callOpts, candidateProvider, candidateThinking, true, ts.agent.ID)
 			exec.suppressReasoning = shouldSuppressReasoningFor(candidateThinking)
-			return candidateProvider.Chat(ctx, messagesForCall, toolDefsForCall, candidate.Model, callOpts)
+			candidateMedia := nativeMediaForCall(candidateCfg, candidateProvider)
+			applyNativeMediaOption(callOpts, candidateMedia, ts.agent.ContextWindow)
+			return candidateProvider.Chat(
+				ctx,
+				messagesForNativeMedia(messagesForCall, candidateMedia, candidate.Model),
+				toolsForNativeMedia(toolDefsForCall, candidateMedia),
+				candidate.Model,
+				callOpts,
+			)
 		}
 
 		if len(exec.activeCandidates) > 1 && p.Fallback != nil {
@@ -423,7 +434,18 @@ func (p *Pipeline) CallLLM(
 			}
 			return fbResult.Response, nil
 		}
-		return exec.activeProvider.Chat(providerCtx, messagesForCall, toolDefsForCall, exec.llmModel, exec.llmOpts)
+		callOpts := exec.llmOpts
+		if frontMedia.Any() {
+			callOpts = shallowCloneLLMOptions(exec.llmOpts)
+			applyNativeMediaOption(callOpts, frontMedia, ts.agent.ContextWindow)
+		}
+		return exec.activeProvider.Chat(
+			providerCtx,
+			messagesForNativeMedia(messagesForCall, frontMedia, exec.llmModel),
+			toolsForNativeMedia(toolDefsForCall, frontMedia),
+			exec.llmModel,
+			callOpts,
+		)
 	}
 
 	// Retry loop
@@ -653,7 +675,7 @@ func (p *Pipeline) CallLLM(
 					p.MediaStore,
 					maxMediaSize,
 					len(rebuilt)-len(protectedTurnTail),
-					ts.mediaLogIDs(),
+					ts.mediaTurn(),
 				)
 			}
 			originalHistoryCount := len(exec.history)
@@ -728,6 +750,23 @@ func (p *Pipeline) CallLLM(
 				"error":     err.Error(),
 			})
 		return ControlBreak, fmt.Errorf("LLM call failed after retries: %w", err)
+	}
+
+	// Each request the provider made before the final one (a native-media
+	// call's video read rounds) is reported on its own, so its usage is
+	// recorded and priced per request. These calls are observe-only: the
+	// rounds are already spent, and a hook's decision applies to the final
+	// response below.
+	if p.Hooks != nil && exec.response != nil {
+		for i := range exec.response.EarlierRequestUsage {
+			usage := exec.response.EarlierRequestUsage[i]
+			_, _ = p.Hooks.AfterLLM(turnCtx, &LLMHookResponse{
+				Meta:     ts.eventMeta("runTurn", "turn.llm.response"),
+				Context:  cloneTurnContext(ts.turnCtx),
+				Model:    exec.llmModel,
+				Response: &providers.LLMResponse{FinishReason: "video_read", Usage: &usage},
+			})
+		}
 	}
 
 	// AfterLLM hook

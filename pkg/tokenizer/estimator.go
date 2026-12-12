@@ -5,6 +5,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sipeed/picoclaw/pkg/providers"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 )
 
 // EstimateMessageTokens estimates the token count for a single message,
@@ -59,9 +60,17 @@ func EstimateMessageTokens(msg providers.Message) int {
 	// Media items (images, files) are serialized by provider adapters into
 	// multipart or image_url payloads. Add a fixed per-item token estimate
 	// directly (not through the chars heuristic) since actual cost depends
-	// on resolution and provider-specific image tokenization.
+	// on resolution and provider-specific image tokenization. Native video
+	// and audio count what they add to the request (an audio file by its
+	// length; see nativemedia.LocalMedia.EstimatedTokens).
 	const mediaTokensPerItem = 256
-	tokens += len(msg.Media) * mediaTokensPerItem
+	for _, ref := range msg.Media {
+		if native, ok := nativemedia.EstimateRefTokens(ref); ok {
+			tokens += native
+			continue
+		}
+		tokens += mediaTokensPerItem
+	}
 
 	return tokens
 }

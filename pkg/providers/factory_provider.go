@@ -157,6 +157,7 @@ func CreateProviderFromConfig(cfg *config.ModelConfig) (LLMProvider, string, err
 			userAgent,
 			azure.WithRequestTimeout(time.Duration(cfg.RequestTimeout)*time.Second),
 			azure.WithResponsesAPIPath("v1/responses"),
+			azure.WithSystemAsDeveloperMessage(cfg.SystemAsDeveloperMessage),
 		)
 		return finalizeProviderFromConfig(provider, modelID, cfg)
 
@@ -169,13 +170,15 @@ func CreateProviderFromConfig(cfg *config.ModelConfig) (LLMProvider, string, err
 			)
 		}
 		if cfg.APIKey() != "" {
-			return finalizeProviderFromConfig(azure.NewProviderWithTimeout(
+			provider := azure.NewProviderWithTimeout(
 				cfg.APIKey(),
 				cfg.APIBase,
 				cfg.Proxy,
 				userAgent,
 				cfg.RequestTimeout,
-			), modelID, cfg)
+			)
+			azure.WithSystemAsDeveloperMessage(cfg.SystemAsDeveloperMessage)(provider)
+			return finalizeProviderFromConfig(provider, modelID, cfg)
 		}
 		provider, err := azure.NewProviderWithIdentityAndTimeout(
 			cfg.APIBase,
@@ -186,6 +189,7 @@ func CreateProviderFromConfig(cfg *config.ModelConfig) (LLMProvider, string, err
 		if err != nil {
 			return nil, "", err
 		}
+		azure.WithSystemAsDeveloperMessage(cfg.SystemAsDeveloperMessage)(provider)
 		return finalizeProviderFromConfig(provider, modelID, cfg)
 
 	case "bedrock":

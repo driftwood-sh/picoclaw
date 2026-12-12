@@ -1594,6 +1594,50 @@ func TestLoadConfig_LoadImageCanBeDisabled(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_NativeMediaAndLoadMedia(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	// A tools section that names load_image but not load_media (as configs
+	// written before load_media existed do) keeps load_media's default.
+	raw := `{
+  "version": 2,
+  "model_list": [{"model_name":"astra","model":"gpt-6.3-astra","provider":"openai-responses",
+                  "api_keys":["x"],"native_media":["video","audio"]}],
+  "tools": {"load_image": {"enabled": true}}
+}`
+	if err := os.WriteFile(configPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		t.Fatalf("LoadConfig() error: %v", err)
+	}
+	if !cfg.Tools.IsToolEnabled("load_media") || cfg.Tools.LoadMedia.MaxVideoBytes != 0 {
+		t.Fatalf("load_media = %+v, want enabled with default limits", cfg.Tools.LoadMedia)
+	}
+	mc, err := cfg.GetModelConfig("astra")
+	if err != nil {
+		t.Fatalf("GetModelConfig() error: %v", err)
+	}
+	if len(mc.NativeMedia) != 2 || mc.NativeMedia[0] != "video" || mc.NativeMedia[1] != "audio" {
+		t.Fatalf("NativeMedia = %q", mc.NativeMedia)
+	}
+	if !DefaultConfig().Tools.IsToolEnabled("load_media") {
+		t.Fatal("DefaultConfig().Tools.IsToolEnabled(load_media) should be true")
+	}
+}
+
+func TestModelConfigValidate_NativeMedia(t *testing.T) {
+	ok := &ModelConfig{ModelName: "astra", Model: "gpt-6.3-astra", NativeMedia: []string{"Video", "audio"}}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	bad := &ModelConfig{ModelName: "astra", Model: "gpt-6.3-astra", NativeMedia: []string{"image"}}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), `unknown kind "image"`) {
+		t.Fatalf("Validate() error = %v, want unknown kind", err)
+	}
+}
+
 func TestLoadConfig_ReactionToolToggle(t *testing.T) {
 	tests := []struct {
 		name        string

@@ -15,6 +15,7 @@ import (
 	"github.com/sipeed/picoclaw/pkg/media"
 	"github.com/sipeed/picoclaw/pkg/memory"
 	"github.com/sipeed/picoclaw/pkg/providers"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 	"github.com/sipeed/picoclaw/pkg/routing"
 	"github.com/sipeed/picoclaw/pkg/session"
 	"github.com/sipeed/picoclaw/pkg/tools"
@@ -66,6 +67,13 @@ type AgentInstance struct {
 	// refusal failover model. Empty when refusal_failover is not configured —
 	// every hold/failover code path gates on this being non-empty.
 	RefusalFailoverCandidates []providers.FallbackCandidate
+
+	// NativeMedia is what the agent's primary model takes as native input
+	// (its model entry's native_media). It registers load_media and decides
+	// whether video and audio from this turn's tool results are given to
+	// the model natively; a call that lands on a model without them gets a
+	// note instead (see nativeMediaForCall).
+	NativeMedia nativemedia.Kinds
 
 	// refusalHold marks the refusal failover model as the turn-start model
 	// until the stored instant. Held behind a pointer so the shallow agent
@@ -202,8 +210,14 @@ func NewAgentInstance(
 	}
 
 	var thinkingLevelStr string
+	var nativeMediaKinds nativemedia.Kinds
 	if mc, err := cfg.GetModelConfig(model); err == nil {
 		thinkingLevelStr = mc.ThinkingLevel
+		nativeMediaKinds, _ = nativemedia.ParseKinds(mc.NativeMedia)
+		if nativeMediaKinds.Any() && !providerSupportsNativeMedia(provider) {
+			logger.WarnCF("agent", "Model declares native_media but its provider cannot send it; "+
+				"video and audio will reach it as notes", map[string]any{"agent_id": agentID, "model": model})
+		}
 	}
 	thinkingLevel := parseThinkingLevel(thinkingLevelStr)
 	thinkingLevelConfigured := isConfiguredThinkingLevel(thinkingLevelStr)
@@ -301,6 +315,7 @@ func NewAgentInstance(
 		ThinkingLevel:             thinkingLevel,
 		ThinkingLevelConfigured:   thinkingLevelConfigured,
 		ContextWindow:             contextWindow,
+		NativeMedia:               nativeMediaKinds,
 		SummarizeMessageThreshold: summarizeMessageThreshold,
 		SummarizeTokenPercent:     summarizeTokenPercent,
 		Provider:                  provider,

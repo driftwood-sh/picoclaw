@@ -460,6 +460,9 @@ func DefaultConfig() *Config {
 			LoadImage: ToolConfig{
 				Enabled: true,
 			},
+			LoadMedia: LoadMediaConfig{
+				Enabled: true,
+			},
 			Message: MessageToolsConfig{
 				ToolConfig: ToolConfig{
 					Enabled: true,

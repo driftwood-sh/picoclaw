@@ -2,11 +2,14 @@ package agent
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
+	"github.com/sipeed/picoclaw/pkg/config"
 	"github.com/sipeed/picoclaw/pkg/logger"
 	"github.com/sipeed/picoclaw/pkg/providers"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 )
 
 var resolvedImagePathTagRegex = regexp.MustCompile(`\[image:[^\s\]][^\]]*\]`)
@@ -107,6 +110,119 @@ func sameCandidateSet(a, b []providers.FallbackCandidate) bool {
 	return true
 }
 
+// messagesContainCurrentTurnImageMedia reports whether messages carry media
+// other than native video or audio: images, or image path tags.
+func messagesContainCurrentTurnImageMedia(messages []providers.Message) bool {
+	for _, msg := range messages {
+		for _, ref := range msg.Media {
+			if !nativemedia.IsLocalRef(ref) {
+				return true
+			}
+		}
+		if resolvedImagePathTagRegex.MatchString(msg.Content) {
+			return true
+		}
+	}
+	return false
+}
+
+// providerSupportsNativeMedia reports whether a provider can give a model
+// video and audio natively.
+func providerSupportsNativeMedia(provider providers.LLMProvider) bool {
+	nm, ok := provider.(providers.NativeMediaCapable)
+	return ok && nm.SupportsNativeMedia()
+}
+
+// nativeMediaForCall is what one call's model takes natively: its model
+// entry's native_media, when its provider can send it.
+func nativeMediaForCall(cfg *config.ModelConfig, provider providers.LLMProvider) nativemedia.Kinds {
+	if cfg == nil || len(cfg.NativeMedia) == 0 || !providerSupportsNativeMedia(provider) {
+		return nativemedia.Kinds{}
+	}
+	kinds, err := nativemedia.ParseKinds(cfg.NativeMedia)
+	if err != nil {
+		return nativemedia.Kinds{}
+	}
+	return kinds
+}
+
+// applyNativeMediaOption tells the provider what the call's model takes
+// natively and the agent's context window (its video reads are budgeted to
+// stay under it), and nothing to a model that takes no native media.
+func applyNativeMediaOption(opts map[string]any, kinds nativemedia.Kinds, contextWindow int) {
+	if kinds.Any() {
+		opts[nativemedia.OptionKey] = kinds.List()
+		if contextWindow > 0 {
+			opts[nativemedia.ContextWindowOption] = contextWindow
+		}
+		return
+	}
+	delete(opts, nativemedia.OptionKey)
+	delete(opts, nativemedia.ContextWindowOption)
+}
+
+// messagesForNativeMedia returns messages for one call's model: native media
+// it does not take (a fallback, a light or image model) become a note in the
+// message that carried them, so the model knows what it was not shown.
+// Messages without native media are returned as they are.
+func messagesForNativeMedia(
+	messages []providers.Message,
+	kinds nativemedia.Kinds,
+	modelName string,
+) []providers.Message {
+	var out []providers.Message
+	for i, msg := range messages {
+		var kept []string
+		var notes []string
+		changed := false
+		for _, ref := range msg.Media {
+			local, ok := nativemedia.ParseLocalRef(ref)
+			if !ok || kinds.Has(local.Kind) {
+				kept = append(kept, ref)
+				continue
+			}
+			changed = true
+			notes = append(notes, fmt.Sprintf(
+				"[%s %s is not shown: the model answering now (%s) cannot take %s input]",
+				local.Kind, filepath.Base(local.Path), modelName, local.Kind))
+		}
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = append([]providers.Message(nil), messages...)
+		}
+		msg.Media = kept
+		msg.Content = strings.TrimSpace(msg.Content + "\n" + strings.Join(notes, "\n"))
+		out[i] = msg
+	}
+	if out == nil {
+		return messages
+	}
+	return out
+}
+
+// toolsForNativeMedia leaves load_media out of a call whose model takes no
+// native media.
+func toolsForNativeMedia(tools []providers.ToolDefinition, kinds nativemedia.Kinds) []providers.ToolDefinition {
+	if kinds.Any() {
+		return tools
+	}
+	for i, td := range tools {
+		if td.Function.Name != "load_media" {
+			continue
+		}
+		out := append([]providers.ToolDefinition(nil), tools[:i]...)
+		for _, rest := range tools[i+1:] {
+			if rest.Function.Name != "load_media" {
+				out = append(out, rest)
+			}
+		}
+		return out
+	}
+	return tools
+}
+
 func messagesContainCurrentTurnMediaTurn(messages []providers.Message) bool {
 	for _, msg := range messages {
 		if len(msg.Media) > 0 {
@@ -120,8 +236,11 @@ func messagesContainCurrentTurnMediaTurn(messages []providers.Message) bool {
 }
 
 func (p *Pipeline) routeMediaTurn(ts *turnState, exec *turnExecution) error {
-	if p == nil || ts == nil || ts.agent == nil || exec == nil ||
-		!messagesContainCurrentTurnMediaTurn(currentTurnMessages(exec.callMessages, exec.currentTurnStart)) {
+	if p == nil || ts == nil || ts.agent == nil || exec == nil {
+		return nil
+	}
+	current := currentTurnMessages(exec.callMessages, exec.currentTurnStart)
+	if !messagesContainCurrentTurnMediaTurn(current) {
 		return nil
 	}
 
@@ -130,7 +249,9 @@ func (p *Pipeline) routeMediaTurn(ts *turnState, exec *turnExecution) error {
 	var routeReason string
 
 	switch {
-	case len(ts.agent.ImageCandidates) > 0:
+	// Native video or audio stays on the agent's own model, which takes it:
+	// the image model is for images.
+	case len(ts.agent.ImageCandidates) > 0 && messagesContainCurrentTurnImageMedia(current):
 		targetCandidates = append([]providers.FallbackCandidate(nil), ts.agent.ImageCandidates...)
 		targetModelName = strings.TrimSpace(p.Cfg.Agents.Defaults.ImageModel)
 		routeReason = "configured_image_model"

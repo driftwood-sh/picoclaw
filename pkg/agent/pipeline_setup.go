@@ -44,7 +44,7 @@ func (p *Pipeline) SetupTurn(ctx context.Context, ts *turnState) (*turnExecution
 		currentTurnStart = len(messages) - 1
 	}
 
-	messages = resolveMediaRefs(messages, p.MediaStore, maxMediaSize, currentTurnStart, ts.mediaLogIDs())
+	messages = resolveMediaRefs(messages, p.MediaStore, maxMediaSize, currentTurnStart, ts.mediaTurn())
 
 	if !ts.opts.NoHistory {
 		toolDefs := filterToolsByTurnProfile(ts.agent.Tools.ToProviderDefs(), ts.profile)
@@ -94,7 +94,7 @@ func (p *Pipeline) SetupTurn(ctx context.Context, ts *turnState) (*turnExecution
 						p.MediaStore,
 						maxMediaSize,
 						rebuiltCurrentTurnStart,
-						ts.mediaLogIDs(),
+						ts.mediaTurn(),
 					)
 				},
 				ts.agent.ContextWindow,

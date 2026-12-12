@@ -219,6 +219,44 @@ func TestCreateProviderFromConfig_OpenAIResponses(t *testing.T) {
 	}
 }
 
+// system_as_developer_message on an openai-responses entry moves the system
+// prompt from the top-level instructions to a leading developer message.
+func TestCreateProviderFromConfig_OpenAIResponsesSystemAsDeveloperMessage(t *testing.T) {
+	for _, asDeveloper := range []bool{false, true} {
+		var body map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, _ = w.Write([]byte(`{"id":"r","object":"response","status":"completed","output":[]}`))
+		}))
+		cfg := &config.ModelConfig{
+			ModelName:                "gpt-6-3-astra",
+			Provider:                 "openai-responses",
+			Model:                    "gpt-6.3-astra",
+			APIBase:                  server.URL,
+			SystemAsDeveloperMessage: asDeveloper,
+		}
+		cfg.SetAPIKey("test-key")
+		provider, _, err := CreateProviderFromConfig(cfg)
+		if err != nil {
+			t.Fatalf("CreateProviderFromConfig() error = %v", err)
+		}
+		_, err = provider.Chat(t.Context(), []Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "hi"}},
+			nil, "gpt-6.3-astra", nil)
+		server.Close()
+		if err != nil {
+			t.Fatalf("Chat() error = %v", err)
+		}
+		_, hasInstructions := body["instructions"]
+		first, _ := body["input"].([]any)[0].(map[string]any)
+		if asDeveloper && (hasInstructions || first["role"] != "developer" || first["content"] != "sys") {
+			t.Fatalf("system_as_developer_message: instructions present = %v, first input = %v", hasInstructions, first)
+		}
+		if !asDeveloper && (body["instructions"] != "sys" || first["role"] != "user") {
+			t.Fatalf("default: instructions = %v, first input = %v", body["instructions"], first)
+		}
+	}
+}
+
 // An anthropic-messages entry's thinking_level must reach the provider (it is
 // sent as output_config.effort), so the provider reports thinking support.
 func TestCreateProviderFromConfig_AnthropicMessagesSupportsThinking(t *testing.T) {

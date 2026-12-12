@@ -30,6 +30,9 @@ type MediaMeta struct {
 	ContentType   string
 	Source        string        // "telegram", "discord", "tool:image-gen", etc.
 	CleanupPolicy CleanupPolicy // defaults to CleanupPolicyDeleteOnCleanup
+	// DurationSeconds is the length of a video or audio file, when the
+	// producer measured it (load_media does); 0 when unknown.
+	DurationSeconds float64
 }
 
 // MediaStore manages the lifecycle of media files associated with processing scopes.

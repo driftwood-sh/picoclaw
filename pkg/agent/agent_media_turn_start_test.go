@@ -73,7 +73,7 @@ func TestResolveMediaRefs_WarnsWhenCurrentTurnStartIsOutOfRange(t *testing.T) {
 				{Role: "assistant", Content: "loading the image"},
 				toolResultPromptMessage("Image loaded", "call_out_of_range", []string{ref}),
 			}
-			ids := turnLogIDs{sessionKey: "session-out-of-range", turnID: "turn-out-of-range"}
+			ids := mediaTurn{sessionKey: "session-out-of-range", turnID: "turn-out-of-range"}
 			result := resolveMediaRefs(messages, store, config.DefaultMaxMediaSize, tt.currentTurnStart, ids)
 
 			// Behavior is unchanged: the index is still clamped.

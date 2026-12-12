@@ -100,6 +100,11 @@ func (p *toolSchemaTransformProvider) SupportsNativeSearch() bool {
 	return ok && ns.SupportsNativeSearch()
 }
 
+func (p *toolSchemaTransformProvider) SupportsNativeMedia() bool {
+	nm, ok := p.delegate.(NativeMediaCapable)
+	return ok && nm.SupportsNativeMedia()
+}
+
 func (p *toolSchemaTransformProvider) Close() {
 	if stateful, ok := p.delegate.(StatefulProvider); ok {
 		stateful.Close()
