@@ -1168,7 +1168,13 @@ type MediaCleanupConfig struct {
 // with native_media a local video or audio file. It is registered only for
 // an agent whose model declares native_media.
 type LoadMediaConfig struct {
-	Enabled bool `json:"enabled" yaml:"-" env:"ENABLED"`
+	// Look combines both native loaders when both are enabled. An optional
+	// trusted executable receives one opaque reference as its last argument
+	// and streams the authorized file to stdout.
+	Look          bool     `json:"look,omitempty"           yaml:"-"`
+	Resolver      []string `json:"resolver,omitempty"       yaml:"-"`
+	ReferenceHelp string   `json:"reference_help,omitempty" yaml:"-"`
+	Enabled       bool     `json:"enabled"                  yaml:"-" env:"ENABLED"`
 	// MaxVideoBytes caps the size of a video (default 1 GiB). The video is
 	// read from the local file, frames and soundtrack on request.
 	MaxVideoBytes int64 `json:"max_video_bytes,omitempty" yaml:"-" env:"MAX_VIDEO_BYTES"`

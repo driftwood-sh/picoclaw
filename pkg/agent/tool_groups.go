@@ -42,7 +42,8 @@ func groupTools(defs []providers.ToolDefinition, groups []config.ToolGroup) ([]p
 			fn, ok := visible[name]
 			// The provider selects native media and search separately per
 			// fallback candidate. Their original names must stay visible.
-			if !ok || action == "" || name == "load_media" || name == "web_search" || routes.members[name] != "" {
+			if !ok || action == "" || name == "load_media" || name == "look" || name == "web_search" ||
+				routes.members[name] != "" {
 				continue
 			}
 			actions[action] = fn

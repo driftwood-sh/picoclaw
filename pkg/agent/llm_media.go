@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/sipeed/picoclaw/pkg/config"
@@ -202,25 +203,26 @@ func messagesForNativeMedia(
 	return out
 }
 
-// toolsForNativeMedia leaves load_media out of a call whose model takes no
-// native media.
+// A native model sees one combined tool when opted in. Keep load_image
+// available to image-only fallback models and leave the registry unchanged.
 func toolsForNativeMedia(tools []providers.ToolDefinition, kinds nativemedia.Kinds) []providers.ToolDefinition {
-	if kinds.Any() {
+	look := kinds.Any() && slices.ContainsFunc(tools, func(t providers.ToolDefinition) bool {
+		return t.Function.Name == "look"
+	})
+	if kinds.Any() && !look {
 		return tools
 	}
-	for i, td := range tools {
-		if td.Function.Name != "load_media" {
-			continue
+	return slices.DeleteFunc(slices.Clone(tools), func(t providers.ToolDefinition) bool {
+		switch t.Function.Name {
+		case "load_media":
+			return true
+		case "look":
+			return !look
+		case "load_image":
+			return look
 		}
-		out := append([]providers.ToolDefinition(nil), tools[:i]...)
-		for _, rest := range tools[i+1:] {
-			if rest.Function.Name != "load_media" {
-				out = append(out, rest)
-			}
-		}
-		return out
-	}
-	return tools
+		return false
+	})
 }
 
 func messagesContainCurrentTurnMediaTurn(messages []providers.Message) bool {

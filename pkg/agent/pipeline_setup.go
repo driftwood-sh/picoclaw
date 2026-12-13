@@ -4,16 +4,40 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/sipeed/picoclaw/pkg/logger"
 	"github.com/sipeed/picoclaw/pkg/providers"
+	"github.com/sipeed/picoclaw/pkg/tools"
+	fstools "github.com/sipeed/picoclaw/pkg/tools/fs"
 )
+
+// Resolve opt-in video previews once, outside the socket reader. A bad
+// preview must never suppress the completion message or trigger another run.
+func (ts *turnState) attachVideos(ctx context.Context) {
+	in := ts.opts.Dispatch.InboundContext
+	if in == nil || in.Channel != "pico_client" || in.Raw["media_refs"] == "" ||
+		!ts.agent.NativeMedia.Video || !turnProfileToolAllowed(ts.profile, "look") {
+		return
+	}
+	var refs []string
+	if err := json.Unmarshal([]byte(in.Raw["media_refs"]), &refs); err != nil || len(refs) == 0 {
+		return
+	}
+	tool, _ := ts.agent.Tools.Get("look")
+	if look, ok := tool.(*fstools.LookTool); ok {
+		result := look.AttachVideos(tools.WithToolContext(ctx, ts.channel, ts.chatID), refs)
+		ts.userMessage += "\n" + result.ForLLM
+		ts.media = append(ts.media, result.Media...)
+	}
+}
 
 // SetupTurn extracts the one-time initialization phase, returning a
 // turnExecution populated with history, messages, and candidate selection.
 // It replaces lines 56-145 of the original runTurn.
 func (p *Pipeline) SetupTurn(ctx context.Context, ts *turnState) (*turnExecution, error) {
+	ts.attachVideos(ctx)
 	cfg := p.Cfg
 	maxMediaSize := cfg.Agents.Defaults.GetMaxMediaSize()
 

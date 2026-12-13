@@ -828,3 +828,19 @@ func TestClientChannel_FlappingConnectionBacksOff(t *testing.T) {
 		t.Fatalf("%d dials in 3s; want 2..8 (backed off, but still redialing)", n)
 	}
 }
+
+func TestClientKeepsPreviewHandlesSeparate(t *testing.T) {
+	ch, mb := newTestPicoClientChannel(t)
+	ch.handleServerMessage(&picoConn{sessionID: "test"}, PicoMessage{
+		Type:    TypeMessageCreate,
+		Payload: map[string]any{PayloadKeyContent: "complete", "media_refs": []any{"clip:a", "clip:b"}},
+	})
+	select {
+	case msg := <-mb.InboundChan():
+		if len(msg.Media) != 0 || msg.Context.Raw["media_refs"] != `["clip:a","clip:b"]` {
+			t.Fatalf("wrong media: %+v", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no completion")
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/sipeed/picoclaw/pkg/skills"
 	"github.com/sipeed/picoclaw/pkg/state"
 	"github.com/sipeed/picoclaw/pkg/tools"
+	fstools "github.com/sipeed/picoclaw/pkg/tools/fs"
 )
 
 func NewAgentLoop(
@@ -255,8 +256,9 @@ func registerSharedTools(
 			agent.Tools.Register(tools.NewSendTTSTool(ttsProvider, nil))
 		}
 
+		var loadImageTool *tools.LoadImageTool
 		if cfg.Tools.IsToolEnabled("load_image") {
-			loadImageTool := tools.NewLoadImageTool(
+			loadImageTool = tools.NewLoadImageTool(
 				agent.Workspace,
 				cfg.Agents.Defaults.RestrictToWorkspace,
 				cfg.Agents.Defaults.GetMaxMediaSize(),
@@ -270,7 +272,7 @@ func registerSharedTools(
 		// audio natively (model entry native_media); every other agent's
 		// tool list is unchanged.
 		if agent.NativeMedia.Any() && cfg.Tools.IsToolEnabled("load_media") {
-			agent.Tools.Register(tools.NewLoadMediaTool(
+			loadMediaTool := tools.NewLoadMediaTool(
 				agent.Workspace,
 				cfg.Agents.Defaults.RestrictToWorkspace,
 				agent.NativeMedia,
@@ -278,7 +280,13 @@ func registerSharedTools(
 				cfg.Tools.LoadMedia.MaxAudioBytes,
 				nil,
 				allowReadPaths,
-			))
+			)
+			agent.Tools.Register(loadMediaTool)
+			if opts := cfg.Tools.LoadMedia; opts.Look && loadImageTool != nil {
+				agent.Tools.Register(
+					fstools.NewLookTool(loadImageTool, loadMediaTool, opts.Resolver, opts.ReferenceHelp),
+				)
+			}
 		}
 
 		// Skill discovery and installation tools

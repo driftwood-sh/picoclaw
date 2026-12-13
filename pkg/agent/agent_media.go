@@ -189,6 +189,14 @@ func resolveMediaRefs(
 			mime := detectMIME(localPath, meta)
 			pathTags = append(pathTags, buildPathTag(mime, localPath))
 
+			// The only user-turn preview is an MP4 staged by the loader
+			// from a structured channel reference. Ordinary uploads stay path tags.
+			if m.Role == "user" && idx >= currentTurnStart && meta.Source == "tool:load_media" &&
+				mime == "video/mp4" && turn.nativeMedia.Video {
+				resolved = append(resolved, nativemedia.LocalRef(nativemedia.LocalMedia{
+					MIME: mime, Kind: nativemedia.Video, Path: localPath, Seconds: meta.DurationSeconds,
+				}))
+			}
 			if m.Role == "tool" && idx >= currentTurnStart {
 				if strings.HasPrefix(mime, "image/") {
 					dataURL := encodeImageToDataURL(localPath, mime, info, maxSize)
