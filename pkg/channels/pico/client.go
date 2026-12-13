@@ -406,6 +406,12 @@ func (c *PicoClientChannel) handleServerMessage(pc *picoConn, msg PicoMessage) {
 		},
 	}
 
+	// Keep these separate from inline images, message text and local paths.
+	if refs, ok := msg.Payload["media_refs"].([]any); ok && len(refs) > 0 && len(refs) <= 4 {
+		if data, err := json.Marshal(refs); err == nil && len(data) <= 1200 {
+			inboundCtx.Raw["media_refs"] = string(data)
+		}
+	}
 	c.HandleInboundContext(c.ctx, chatID, content, media, inboundCtx, sender)
 }
 

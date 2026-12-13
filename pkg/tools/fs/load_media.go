@@ -138,6 +138,10 @@ func (t *LoadMediaTool) Execute(ctx context.Context, args map[string]any) *ToolR
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("invalid path: %v", err))
 	}
+	return t.load(ctx, resolved, channel, chatID, false)
+}
+
+func (t *LoadMediaTool) load(ctx context.Context, resolved, channel, chatID string, temporary bool) *ToolResult {
 	info, err := os.Stat(resolved)
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("file not found: %v", err))
@@ -214,11 +218,15 @@ func (t *LoadMediaTool) Execute(ctx context.Context, args map[string]any) *ToolR
 			filename, humanBytes(info.Size()), humanSeconds(meta.DurationSeconds))
 	}
 
+	policy := media.CleanupPolicyForgetOnly
+	if temporary {
+		policy = media.CleanupPolicyDeleteOnCleanup
+	}
 	ref, err := t.mediaStore.Store(resolved, media.MediaMeta{
 		Filename:        filename,
 		ContentType:     mime,
 		Source:          "tool:load_media",
-		CleanupPolicy:   media.CleanupPolicyForgetOnly,
+		CleanupPolicy:   policy,
 		DurationSeconds: meta.DurationSeconds,
 	}, fmt.Sprintf("tool:load_media:%s:%s", channel, chatID))
 	if err != nil {

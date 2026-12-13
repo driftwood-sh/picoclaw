@@ -184,6 +184,7 @@ func TestMessagesContainCurrentTurnImageMedia(t *testing.T) {
 type nativeMediaPlanner struct {
 	mu        sync.Mutex
 	path      string
+	compare   []any
 	calls     int
 	toolNames [][]string
 	messages  [][]providers.Message
@@ -213,6 +214,11 @@ func (p *nativeMediaPlanner) Chat(
 	p.opts = append(p.opts, opts)
 	p.uploads = append(p.uploads, nativemedia.UploadsFromContext(ctx))
 	p.quotas = append(p.quotas, nativemedia.ReadQuotaFromContext(ctx))
+	if p.calls == 1 && p.compare != nil {
+		return &providers.LLMResponse{ToolCalls: []providers.ToolCall{{
+			ID: "call_look", Type: "function", Name: "look", Arguments: map[string]any{"sources": p.compare},
+		}}}, nil
+	}
 	if p.calls == 1 {
 		return &providers.LLMResponse{ToolCalls: []providers.ToolCall{{
 			ID: "call_load_media", Type: "function", Name: "load_media",
@@ -512,5 +518,69 @@ func TestAgentLoop_EachModelRequestIsReportedOnItsOwn(t *testing.T) {
 	}
 	if recorder.responses[0].FinishReason != "video_read" || recorder.responses[2].Content != "watched" {
 		t.Fatalf("after_llm responses = %+v", recorder.responses)
+	}
+}
+
+func TestNativeLookComparisonAndPreview(t *testing.T) {
+	dir := t.TempDir()
+	first := mediatest.Video(t, dir, "first.mp4", 1, true)
+	second := mediatest.Video(t, dir, "second.mp4", 2, false)
+	cfg := nativeMediaConfig(dir)
+	cfg.Tools.LoadImage.Enabled = true
+	cfg.Tools.LoadMedia.Look = true
+	cfg.Tools.LoadMedia.Resolver = []string{"sh", "-c", `test "$1" = clip:first && cat "$0"`, first}
+	planner := &nativeMediaPlanner{compare: []any{first, "missing.mp4", second}}
+	al := NewAgentLoop(cfg, bus.NewMessageBus(), planner)
+	store := media.NewFileMediaStore()
+	al.SetMediaStore(store)
+	defer store.ReleaseAll("tool:load_media:pico_client:room")
+	ctx, cancel := context.WithTimeout(t.Context(), responseTimeout)
+	defer cancel()
+	_, err := al.processMessage(ctx, testInboundMessage(bus.InboundMessage{
+		Context: bus.InboundContext{
+			Channel: "pico_client", ChatID: "room", ChatType: "direct", SenderID: "remote", MessageID: "m1",
+			Raw: map[string]string{"media_refs": `["clip:first","/etc/invalid","clip:missing"]`},
+		},
+		Content: "Compare the two versions", SessionKey: "agent:main:pico_client:direct:remote",
+	}))
+	if err != nil || planner.calls != 2 {
+		t.Fatalf("compare: %v after %d requests", err, planner.calls)
+	}
+	names := planner.toolNames[0]
+	if !slices.Contains(names, "look") || slices.Contains(names, "load_media") || slices.Contains(names, "load_image") {
+		t.Fatalf("wrong menu: %v", names)
+	}
+	initial := planner.messages[0][len(planner.messages[0])-1]
+	if len(initial.Media) != 1 || !strings.Contains(initial.Content, "unavailable") {
+		t.Fatalf("missing preview or warnings: %+v", initial)
+	}
+	if local, ok := nativemedia.ParseLocalRef(
+		initial.Media[0],
+	); !ok || local.Kind != nativemedia.Video ||
+		local.Seconds < 0.9 {
+		t.Fatal("preview not native")
+	}
+	last := planner.messages[1][len(planner.messages[1])-1]
+	if len(last.Media) != 2 {
+		t.Fatalf("missing comparison: %+v", last)
+	}
+	for i, path := range []string{first, second} {
+		if local, ok := nativemedia.ParseLocalRef(last.Media[i]); !ok || local.Path != path {
+			t.Fatalf("wrong order: %+v", last)
+		}
+	}
+}
+
+func TestNativeLookFallbackKeepsImages(t *testing.T) {
+	defs := make([]providers.ToolDefinition, 0, 3)
+	for _, name := range []string{"look", "load_media", "load_image"} {
+		defs = append(
+			defs,
+			providers.ToolDefinition{Type: "function", Function: providers.ToolFunctionDefinition{Name: name}},
+		)
+	}
+	got := toolsForNativeMedia(defs, nativemedia.Kinds{})
+	if len(got) != 1 || got[0].Function.Name != "load_image" {
+		t.Fatal(got)
 	}
 }

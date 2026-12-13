@@ -59,7 +59,7 @@ Only actions available to the current agent and turn appear. A group with
 no available actions disappears. List each tool in one group and choose
 unique names. Existing functions take precedence over group names. If a
 tool appears more than once, the first group wins. Tools outside the
-groups, including the provider-specific `load_media` and `web_search`, keep
+groups, including the provider-specific `look`, `load_media` and `web_search`, keep
 their direct names.
 
 The current menu takes precedence over examples in earlier turns or
@@ -673,6 +673,23 @@ The skills tool configures skill discovery and installation via registries like 
 | Config | Type | Default | Description |
 |--------|------|---------|-------------|
 | `enabled` | bool | `true` | Register the tool for agents whose model declares `native_media` |
+| `look` | bool | `false` | Show one `look` tool when both loaders are enabled. Image-only fallback models keep `load_image`. |
+| `resolver` | string[] | empty | Optional trusted executable and fixed arguments for scoped references |
+| `reference_help` | string | empty | Describe supported handles in the tool description |
+
+With `look` enabled the model can request `{"sources":["before.mp4","after.mp4"]}`.
+It receives up to four inputs together, in order, with individual errors for missing
+items. Native video reads still consume the turn's shared allowance. Local paths
+use the usual workspace rules.
+
+For a handle such as `clip:sample`, PicoClaw appends the handle as one argument
+and reads the executable's stdout as file bytes (128 MiB per handle, 45 seconds
+shared across the call). The executable must authorize access, return a nonzero
+status on failure, and avoid printing credentials. Downloaded files expire
+with the media store. A trusted Pico client server can send `media_refs` in
+a message payload with up to four MP4 handles for immediate review. Plain
+message text cannot trigger downloads. No local paths or URLs are accepted
+as automatic previews.
 | `max_video_bytes` | int | `1073741824` | Largest MP4 the agent may load (1 GiB) |
 | `max_audio_bytes` | int | `104857600` | Largest audio file (100 MiB, OpenAI's upload limit, which is also the ceiling) |
 

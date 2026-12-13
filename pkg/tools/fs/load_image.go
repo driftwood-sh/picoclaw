@@ -10,11 +10,12 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/sipeed/picoclaw/pkg/config"
-	"github.com/sipeed/picoclaw/pkg/media"
 	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+
+	"github.com/sipeed/picoclaw/pkg/config"
+	"github.com/sipeed/picoclaw/pkg/media"
 )
 
 // Anthropic rejects any side over 2,000 px once a request contains enough
@@ -123,6 +124,10 @@ func (t *LoadImageTool) Execute(ctx context.Context, args map[string]any) *ToolR
 		return ErrorResult(fmt.Sprintf("invalid path: %v", err))
 	}
 
+	return t.load(resolved, channel, chatID, false)
+}
+
+func (t *LoadImageTool) load(resolved, channel, chatID string, temporary bool) *ToolResult {
 	info, err := os.Stat(resolved)
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("file not found: %v", err))
@@ -150,7 +155,10 @@ func (t *LoadImageTool) Execute(ctx context.Context, args map[string]any) *ToolR
 		return ErrorResult(fmt.Sprintf("failed to prepare image: %v", err))
 	}
 	cleanupPolicy := media.CleanupPolicyForgetOnly
-	if resized {
+	if temporary && resized {
+		_ = os.Remove(resolved)
+	}
+	if resized || temporary {
 		cleanupPolicy = media.CleanupPolicyDeleteOnCleanup
 	}
 	scope := fmt.Sprintf("tool:load_image:%s:%s", channel, chatID)
