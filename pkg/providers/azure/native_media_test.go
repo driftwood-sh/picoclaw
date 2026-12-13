@@ -751,3 +751,44 @@ func TestChat_ContextOverflowWithMediaIsRetriedWithoutIt(t *testing.T) {
 		t.Fatalf("retry = %s", retry)
 	}
 }
+
+func TestChat_VideoGenerationFailure(t *testing.T) {
+	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
+	messages := []Message{
+		{Role: "user", Content: "Finished clip:one", Media: []string{testLocalRef("video/mp4", video)}},
+	}
+	const invalid = `{"error":{"message":"The model produced invalid content. Consider modifying your prompt."}}`
+	t.Run("generation failed with video", func(t *testing.T) {
+		f, p := newFakeOpenAI(t,
+			replyStatus(http.StatusInternalServerError, invalid),
+			replyJSON(response(textOutput("Could not play it."), 5, 0)),
+		)
+		if _, err := p.Chat(t.Context(), messages, functionTool, "gpt-6.3-astra", nativeOpts); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.bodies) != 2 {
+			t.Fatalf("expected one retry, got %d requests", len(f.bodies))
+		}
+		input := asJSON(f.bodies[1]["input"])
+		if strings.Contains(input, "input_video_reference") || !strings.Contains(input, "Finished clip:one") ||
+			!strings.Contains(input, "could not be given to you") {
+			t.Fatalf("retry must keep the event and flag missing video: %s", input)
+		}
+	})
+	for _, test := range []struct {
+		name  string
+		input []Message
+		body  string
+	}{
+		{"unrelated server error", messages, `{"error":{"message":"Service unavailable"}}`},
+		{"no video", []Message{{Role: "user", Content: "Hi"}}, invalid},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, p := newFakeOpenAI(t, replyStatus(http.StatusInternalServerError, test.body))
+			_, err := p.Chat(t.Context(), test.input, functionTool, "gpt-6.3-astra", nativeOpts)
+			if err == nil || len(f.bodies) != 1 {
+				t.Fatalf("expected normal provider error, got %v after %d requests", err, len(f.bodies))
+			}
+		})
+	}
+}

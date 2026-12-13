@@ -554,6 +554,10 @@ func TestNativeLookComparisonAndPreview(t *testing.T) {
 	if len(initial.Media) != 1 || !strings.Contains(initial.Content, "unavailable") {
 		t.Fatalf("missing preview or warnings: %+v", initial)
 	}
+	if !strings.Contains(initial.Content, "clip:first") || strings.Contains(initial.Content, "[video:") ||
+		strings.Contains(initial.Content, "look-clip-") {
+		t.Fatalf("expected a source label without a second path or placeholder: %q", initial.Content)
+	}
 	if local, ok := nativemedia.ParseLocalRef(
 		initial.Media[0],
 	); !ok || local.Kind != nativemedia.Video ||
