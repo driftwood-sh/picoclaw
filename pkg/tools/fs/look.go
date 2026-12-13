@@ -96,8 +96,17 @@ func (t *LookTool) read(ctx context.Context, sources []string, automatic bool) *
 			lines = append(lines, fmt.Sprintf("%d. %q unavailable: %s", i+1, s, r.ForLLM))
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%d. %q: %s", i+1, s, r.ForLLM))
+		if automatic {
+			// Native attachments have their own video IDs. Leave temporary
+			// filenames and path placeholders out of the user's message.
+			lines = append(lines, fmt.Sprintf("%d. %q: attached video.", i+1, s))
+		} else {
+			lines = append(lines, fmt.Sprintf("%d. %q: %s", i+1, s, r.ForLLM))
+		}
 		result.Media = append(result.Media, r.Media...)
+	}
+	if automatic && len(result.Media) > 0 {
+		lines = append(lines, "Check video metadata first, then use video_read for frames and sound.")
 	}
 	result.ForLLM = strings.Join(lines, "\n")
 	result.IsError = len(result.Media) == 0

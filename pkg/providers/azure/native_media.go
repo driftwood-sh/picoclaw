@@ -387,6 +387,11 @@ func (m *nativeMediaRequest) rejected(status int, body []byte) bool {
 		return false
 	}
 	e := parseAPIError(body)
+	// A video reference can fail before the first metadata call. Repeating
+	// that input can reproduce the same generation error on every attempt.
+	if status == http.StatusInternalServerError {
+		return m.hasVideo() && strings.HasPrefix(e.Message, "The model produced invalid content.")
+	}
 	if mediaErrorCodes[e.Code] {
 		return true
 	}

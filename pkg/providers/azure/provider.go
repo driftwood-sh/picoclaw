@@ -243,7 +243,8 @@ func (p *Provider) Chat(
 	}
 
 	refused := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound
-	if refused && (replayed.Replayed() || media.native > 0) {
+	if (refused && (replayed.Replayed() || media.native > 0)) ||
+		(resp.StatusCode == http.StatusInternalServerError && media.hasVideo()) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		switch {
 		case media.rejected(resp.StatusCode, body):
@@ -252,6 +253,9 @@ func (p *Provider) Chat(
 			// turn: retry once with a note in its place, so the model knows
 			// what it was not given and why.
 			reason := apiErrorMessage(body)
+			if resp.StatusCode == http.StatusInternalServerError {
+				reason = "Playback failed before review. Use the original source to retry if needed."
+			}
 			logger.WarnCF("provider.responses", "API rejected native media; retrying without it",
 				map[string]any{"model": model, "media": media.native, "error": reason})
 			withoutMedia(reason)
