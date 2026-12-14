@@ -444,24 +444,113 @@ func TestAgentLoop_Run_RecoversStrandedFounderMessage(t *testing.T) {
 	t.Fatalf("stranded message never reached a turn; provider saw %v", provider.snapshot())
 }
 
-func TestEnqueueSteeringMessage_FullQueueEmitsError(t *testing.T) {
+// TestAgentLoop_Run_BusyTurnKeepsEveryMessageBeyondTen sends more messages
+// than ten into a session whose turn is busy, through the bus the way the
+// relay does, and checks every one of them reaches a turn once it is free.
+func TestAgentLoop_Run_BusyTurnKeepsEveryMessageBeyondTen(t *testing.T) {
+	provider := newTurnOrderProvider()
+	defer provider.release()
+	al, msgBus := newAdmissionTestLoop(t, provider)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	go func() { _ = al.Run(runCtx) }()
+
+	pubCtx, pubCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer pubCancel()
+
+	wake := func(i int) bus.InboundMessage {
+		return bus.InboundMessage{
+			Context: bus.InboundContext{
+				Channel:  "test",
+				ChatID:   "chat1",
+				ChatType: "direct",
+				SenderID: "founder",
+			},
+			Content: fmt.Sprintf("wake-%02d", i),
+		}
+	}
+	sessionKey, _, ok := al.resolveSteeringTarget(wake(0))
+	if !ok {
+		t.Fatal("expected the wake to resolve to a session")
+	}
+
+	// The first message starts a turn, which the provider holds open.
+	if err := msgBus.PublishInbound(pubCtx, wake(0)); err != nil {
+		t.Fatalf("publish wake 0: %v", err)
+	}
+	select {
+	case <-provider.firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first turn never started")
+	}
+
+	// Fourteen more arrive during that turn: four past the ten the queue
+	// used to hold before it refused them.
+	const steered = 14
+	for i := 1; i <= steered; i++ {
+		if err := msgBus.PublishInbound(pubCtx, wake(i)); err != nil {
+			t.Fatalf("publish wake %d: %v", i, err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for al.pendingSteeringCountForScope(sessionKey) < steered {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d messages are queued behind the busy turn",
+				al.pendingSteeringCountForScope(sessionKey), steered)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	provider.release()
+
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		reached := make(map[string]bool)
+		for _, seen := range provider.snapshot() {
+			reached[seen] = true
+		}
+		missing := 0
+		for i := 0; i <= steered; i++ {
+			if !reached[fmt.Sprintf("wake-%02d", i)] {
+				missing++
+			}
+		}
+		if missing == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("not every message reached a turn; provider saw %v", provider.snapshot())
+}
+
+// A message past the tenth must be queued like the others, and nothing may
+// report it as an error: Kalmia's issue tracker turned the old agent.error
+// ("steering_enqueue: steering queue is full") into a failure per dropped
+// message.
+func TestEnqueueSteeringMessage_BeyondTenKeepsMessageWithoutError(t *testing.T) {
 	al, _ := newAdmissionTestLoop(t, newTurnOrderProvider())
 
-	events := make(chan string, 8)
+	const total = 15
+	const scope = "sk_v1_busy"
+
+	received := make(chan InterruptReceivedPayload, total)
+	errored := make(chan string, total)
 	sub, err := al.RuntimeEventBus().Channel().Subscribe(
 		context.Background(),
 		runtimeevents.SubscribeOptions{
-			Name:         "full-queue-watch",
-			Buffer:       MaxQueueSize + 4,
+			Name:         "busy-queue-watch",
+			Buffer:       total * 2,
 			Concurrency:  runtimeevents.Locked,
 			Backpressure: runtimeevents.Block,
 		},
 		func(_ context.Context, evt runtimeevents.Event) error {
-			if evt.Kind == runtimeevents.KindAgentError {
-				select {
-				case events <- evt.Correlation.TraceID:
-				default:
-				}
+			switch evt.Kind {
+			case runtimeevents.KindAgentError:
+				errored <- evt.Correlation.TraceID
+			case runtimeevents.KindAgentInterruptReceived:
+				payload, _ := evt.Payload.(InterruptReceivedPayload)
+				received <- payload
 			}
 			return nil
 		},
@@ -471,29 +560,35 @@ func TestEnqueueSteeringMessage_FullQueueEmitsError(t *testing.T) {
 	}
 	defer sub.Close()
 
-	const scope = "sk_v1_full"
-	for i := 0; i < MaxQueueSize; i++ {
+	for i := 0; i < total; i++ {
 		if err := al.enqueueSteeringMessage(scope, "main", providers.Message{
 			Role:    "user",
-			Content: "filler",
+			Content: fmt.Sprintf("message %d", i),
 		}); err != nil {
-			t.Fatalf("enqueue %d: %v", i, err)
+			t.Fatalf("enqueue %d of %d: %v", i+1, total, err)
 		}
 	}
 
-	if err := al.enqueueSteeringMessage(scope, "main", providers.Message{
-		Role:    "user",
-		Content: "dropped founder message",
-	}); err == nil {
-		t.Fatal("expected the overflowing message to be rejected")
+	if got := al.pendingSteeringCountForScope(scope); got != total {
+		t.Fatalf("queue holds %d messages, want %d", got, total)
 	}
 
+	// The events are delivered in order, so once the last interrupt.received
+	// has arrived any agent.error the enqueues emitted has arrived too.
+	var last InterruptReceivedPayload
+	for i := 0; i < total; i++ {
+		select {
+		case last = <-received:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d messages reported interrupt.received", i, total)
+		}
+	}
+	if last.QueueDepth != total {
+		t.Fatalf("last interrupt.received reports queue depth %d, want %d", last.QueueDepth, total)
+	}
 	select {
-	case tracePath := <-events:
-		if tracePath != "turn.interrupt.dropped" {
-			t.Fatalf("trace path = %q, want turn.interrupt.dropped", tracePath)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("a dropped human message emitted no event")
+	case tracePath := <-errored:
+		t.Fatalf("a queued message emitted agent.error (%s)", tracePath)
+	default:
 	}
 }

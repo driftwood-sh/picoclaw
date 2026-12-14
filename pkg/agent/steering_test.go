@@ -120,7 +120,7 @@ func TestSteeringQueue_ConcurrentAccess(t *testing.T) {
 	sq := newSteeringQueue(SteeringOneAtATime)
 
 	var wg sync.WaitGroup
-	const n = MaxQueueSize
+	const n = 10
 
 	// Push from multiple goroutines
 	for i := 0; i < n; i++ {
@@ -157,33 +157,46 @@ func TestSteeringQueue_ConcurrentAccess(t *testing.T) {
 	}
 }
 
-func TestSteeringQueue_Overflow(t *testing.T) {
-	sq := newSteeringQueue(SteeringOneAtATime)
+// A queue that already holds more messages than any person would send in one
+// turn must keep taking them: a message past the tenth used to be refused and
+// was lost for good.
+func TestSteeringQueue_OverflowKeepsEveryMessage(t *testing.T) {
+	const total = 25
 
-	// Fill the queue up to its maximum capacity
-	for i := 0; i < MaxQueueSize; i++ {
-		err := sq.push(providers.Message{Role: "user", Content: fmt.Sprintf("msg%d", i)})
-		if err != nil {
-			t.Fatalf("unexpected error pushing message %d: %v", i, err)
-		}
-	}
+	for _, mode := range []SteeringMode{SteeringOneAtATime, SteeringAll} {
+		t.Run(string(mode), func(t *testing.T) {
+			sq := newSteeringQueue(mode)
 
-	// Sanity check: ensure the queue is actually full
-	if sq.len() != MaxQueueSize {
-		t.Fatalf("expected queue length %d, got %d", MaxQueueSize, sq.len())
-	}
+			want := make([]string, 0, total)
+			for i := 0; i < total; i++ {
+				text := fmt.Sprintf("msg%d", i)
+				want = append(want, text)
+				sq.push(providers.Message{
+					Role:    "user",
+					Content: text,
+					Media:   []string{fmt.Sprintf("media%d", i)},
+				})
+			}
 
-	// Attempt to push one more message, which MUST fail
-	err := sq.push(providers.Message{Role: "user", Content: "overflow_msg"})
+			if got := sq.len(); got != total {
+				t.Fatalf("queue holds %d messages, want %d", got, total)
+			}
 
-	// Assert the error happened and is the exact one we expect
-	if err == nil {
-		t.Fatal("expected an error when pushing to a full queue, but got nil")
-	}
+			var got, gotMedia []string
+			for msgs := sq.dequeue(); len(msgs) > 0; msgs = sq.dequeue() {
+				for _, msg := range msgs {
+					got = append(got, msg.Content)
+					gotMedia = append(gotMedia, msg.Media...)
+				}
+			}
 
-	expectedErr := "steering queue is full"
-	if err.Error() != expectedErr {
-		t.Errorf("expected error message %q, got %q", expectedErr, err.Error())
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("dequeued %d texts %v, want all %d in order %v", len(got), got, total, want)
+			}
+			if len(gotMedia) != total {
+				t.Fatalf("dequeued %d media paths, want %d", len(gotMedia), total)
+			}
+		})
 	}
 }
 

@@ -66,11 +66,11 @@ err := agentLoop.Steer(providers.Message{
     Content: "change direction, focus on X instead",
 })
 if err != nil {
-    // Queue is full (MaxQueueSize=10) or not initialized
+    // The steering queue is not initialized
 }
 ```
 
-The message is enqueued in a thread-safe manner. Returns an error if the queue is full or not initialized. It will be picked up at the next polling point (after the current tool finishes).
+The message is enqueued in a thread-safe manner. Returns an error only if the queue is not initialized; a busy session's queue never refuses a message. It will be picked up at the next polling point (after the current tool finishes).
 
 ### SteeringMode / SetSteeringMode
 
@@ -201,5 +201,5 @@ This applies both to in-turn steering and to idle-session continuation through
 - Steering **does not interrupt** a tool that is currently executing. It waits for the current tool to finish, then checks the queue.
 - With `one-at-a-time` mode, if multiple messages are enqueued rapidly, they will be processed one per iteration. This gives the model the opportunity to react to each message individually.
 - With `all` mode, all pending messages are combined into a single injection. Useful when you want the agent to receive all the context at once.
-- The steering queue has a maximum capacity of 10 messages (`MaxQueueSize`). `Steer()` returns an error when the queue is full. In the bus drain path, the error is logged as a warning and the message is effectively dropped.
+- The steering queue has no capacity limit: every message stays its own entry, in arrival order, and is delivered by a later poll or by the continuation turns that drain what is left once the turn ends. A message is never dropped or merged into another (a person's words and a system wake must stay apart). Past `SteeringBacklogDepth` (10) queued messages each enqueue logs an info line, and the `agent.interrupt.received` event carries the depth in `queue_depth`.
 - Manual `Steer()` calls made outside an active turn still go to the legacy fallback queue, so older integrations keep working.

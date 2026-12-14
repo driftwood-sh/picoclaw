@@ -97,7 +97,7 @@ A thread-safe FIFO queue, private to the `agent` package.
 
 | Method | Description |
 |--------|-------------|
-| `push(msg) error` | Appends a message to the queue. Returns an error if the queue is full (`MaxQueueSize`) |
+| `push(msg)` | Appends a message to the queue. Never refuses one: there is no size limit |
 | `dequeue() []Message` | Removes and returns messages according to `mode`. Returns `nil` if empty |
 | `len() int` | Returns the current queue length |
 | `setMode(mode)` | Updates the dequeue strategy |
@@ -124,7 +124,7 @@ A new field was added to `processOptions`:
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `Steer` | `Steer(msg providers.Message) error` | Enqueues a steering message. Returns an error if the queue is full or not initialized. Thread-safe, can be called from any goroutine. |
+| `Steer` | `Steer(msg providers.Message) error` | Enqueues a steering message. Returns an error only if the queue is not initialized. Thread-safe, can be called from any goroutine. |
 | `SteeringMode` | `SteeringMode() SteeringMode` | Returns the current dequeue mode. |
 | `SetSteeringMode` | `SetSteeringMode(mode SteeringMode)` | Changes the dequeue mode at runtime. |
 | `Continue` | `Continue(ctx, sessionKey, channel, chatID) (string, error)` | Resumes an idle agent using pending steering messages for the given session. Returns `""` if queue is empty. Uses session-aware active turn checking (won't block on unrelated sessions). |
@@ -312,4 +312,4 @@ flowchart TD
 | Worker pool dispatch in `Run()` | Messages are dispatched to a worker pool instead of a single sequential loop. The session key is atomically reserved via `LoadOrStore` before the worker starts, preventing TOCTOU races. Messages from the same session are serialized; different sessions are processed in parallel (up to `max_parallel_turns`). |
 | No bus drain goroutine | The old `drainBusToSteering` goroutine has been removed. The main `Run()` loop now checks `activeTurnStates` for each inbound message: if a turn is active for the session, the message is enqueued directly to the steering queue; otherwise a new worker is spawned. This eliminates the complexity of drain cancellation and requeuing. |
 | Audio transcription in worker | Audio is transcribed within the worker that processes the turn, not in a separate drain goroutine. |
-| `MaxQueueSize = 10` | Prevents unbounded memory growth if a user sends many messages while the agent is busy. Excess messages are dropped with a warning. |
+| `SteeringBacklogDepth = 10`, no limit | A refused steering message is lost for good: nothing resends it and the agent never learns it was told something (2026-12-14: a 41-minute turn dropped seven platform wakes). The queue keeps every message as its own entry and only logs a backlog past this depth. Messages are not merged either, so a person's words and a system wake never run together. |
