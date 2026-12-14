@@ -23,8 +23,11 @@ const (
 	SteeringOneAtATime SteeringMode = "one-at-a-time"
 	// SteeringAll drains the entire queue in a single poll.
 	SteeringAll SteeringMode = "all"
-	// MaxQueueSize number of possible messages in the Steering Queue
-	MaxQueueSize = 10
+	// SteeringBacklogDepth is the queue depth past which an enqueue is logged
+	// as a backlog. It is not a limit: the queue keeps every message, because
+	// a refused message is lost for good (nothing resends it) and the agent
+	// never sees it.
+	SteeringBacklogDepth = 10
 	// manualSteeringScope is the legacy fallback queue used when no active
 	// turn/session scope is available.
 	manualSteeringScope = "__manual__"
@@ -64,22 +67,20 @@ func normalizeSteeringScope(scope string) string {
 }
 
 // push enqueues a steering message in the legacy fallback scope.
-func (sq *steeringQueue) push(msg providers.Message) error {
-	return sq.pushScope(manualSteeringScope, msg)
+func (sq *steeringQueue) push(msg providers.Message) {
+	sq.pushScope(manualSteeringScope, msg)
 }
 
-// pushScope enqueues a steering message for the provided scope.
-func (sq *steeringQueue) pushScope(scope string, msg providers.Message) error {
+// pushScope enqueues a steering message for the provided scope. It never
+// refuses a message and never merges two: each stays its own entry, in arrival
+// order, because a message's text is all that tells the agent who sent it (a
+// person's words and a "[Driftwood system: ...]" wake must not run together).
+func (sq *steeringQueue) pushScope(scope string, msg providers.Message) {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
 
 	scope = normalizeSteeringScope(scope)
-	queue := sq.queues[scope]
-	if len(queue) >= MaxQueueSize {
-		return fmt.Errorf("steering queue is full")
-	}
-	sq.queues[scope] = append(queue, msg)
-	return nil
+	sq.queues[scope] = append(sq.queues[scope], msg)
 }
 
 // dequeue removes and returns pending steering messages from the legacy
@@ -241,26 +242,17 @@ func (al *AgentLoop) enqueueSteeringMessage(scope, agentID string, msg providers
 	}
 
 	msg = steeringPromptMessage(msg)
-	if err := al.steering.pushScope(scope, msg); err != nil {
-		logger.WarnCF("agent", "Failed to enqueue steering message", map[string]any{
-			"error": err.Error(),
-			"role":  msg.Role,
-			"scope": normalizeSteeringScope(scope),
-		})
-		// A full queue drops the message outright, so it has to leave a trace
-		// an operator can find — a warning in the gateway's own log is not one.
-		al.emitEvent(
-			runtimeevents.KindAgentError,
-			al.steeringEventMeta(scope, agentID, "turn.interrupt.dropped"),
-			ErrorPayload{
-				Stage:   "steering_enqueue",
-				Message: err.Error(),
-			},
-		)
-		return err
-	}
+	al.steering.pushScope(scope, msg)
 
 	queueDepth := al.steering.lenScope(scope)
+	if queueDepth > SteeringBacklogDepth {
+		logger.InfoCF("agent", "Steering queue is backed up; message kept", map[string]any{
+			"role":        msg.Role,
+			"queue_len":   queueDepth,
+			"backlog_len": SteeringBacklogDepth,
+			"scope":       normalizeSteeringScope(scope),
+		})
+	}
 	logger.DebugCF("agent", "Steering message enqueued", map[string]any{
 		"role":        msg.Role,
 		"content_len": len(msg.Content),
