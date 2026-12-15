@@ -1,6 +1,7 @@
 package azure
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,13 +22,14 @@ import (
 // fakeOpenAI serves the Files API and the Responses API: each /responses
 // request gets the next scripted reply.
 type fakeOpenAI struct {
-	t       *testing.T
-	mu      sync.Mutex
-	replies []func(w http.ResponseWriter)
-	bodies  []map[string]any
-	uploads []map[string]string
-	deleted []string
-	nextID  int
+	t        *testing.T
+	mu       sync.Mutex
+	replies  []func(w http.ResponseWriter)
+	bodies   []map[string]any
+	refusals []string
+	uploads  []map[string]string
+	deleted  []string
+	nextID   int
 }
 
 func newFakeOpenAI(t *testing.T, replies ...func(w http.ResponseWriter)) (*fakeOpenAI, *Provider) {
@@ -35,7 +37,57 @@ func newFakeOpenAI(t *testing.T, replies ...func(w http.ResponseWriter)) (*fakeO
 	f := &fakeOpenAI{t: t, replies: replies}
 	server := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(server.Close)
+	// A request the API refuses by its own rules (apiRefusal) is a bug of
+	// the code under test in every test that uses the fake, unless the test
+	// scripts a refusal itself (replyStatus).
+	t.Cleanup(func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.refusals) > 0 {
+			t.Errorf("the API refused requests this provider sent: %q", f.refusals)
+		}
+	})
 	return f, NewProvider("sk-test", server.URL, "", "", WithResponsesAPIPath("v1/responses"))
+}
+
+// apiRefusal returns the 400 message the Responses API answers to a request
+// whose input breaks one of its rules for client video calls, or "". Both
+// refused real requests of an Astra agent, and dropped its films:
+//   - a video_metadata_call_output must hold video metadata, never a string
+//     ("Client metadata calls require video metadata.");
+//   - a number of a replayed video_read_call has at most 16 decimal places,
+//     though the model's own compression can have 17 (0.30000000000000004).
+//
+// The API checks the answers before the calls they answer.
+func apiRefusal(raw []byte) string {
+	var req struct {
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(raw, &req) != nil {
+		return ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(req.Input))
+	dec.UseNumber()
+	var items []map[string]any
+	if dec.Decode(&items) != nil {
+		return ""
+	}
+	for _, item := range items {
+		if item["type"] == "video_metadata_call_output" {
+			if _, ok := item["output"].(map[string]any); !ok {
+				return "Client metadata calls require video metadata."
+			}
+		}
+	}
+	for _, item := range items {
+		if n, ok := item["compression"].(json.Number); ok && item["type"] == "video_read_call" {
+			if _, frac, _ := strings.Cut(n.String(), "."); len(frac) > 16 {
+				return fmt.Sprintf("Invalid input compression: expected at most 16 decimal places, received %d.",
+					len(frac))
+			}
+		}
+	}
+	return ""
 }
 
 func (f *fakeOpenAI) serve(w http.ResponseWriter, r *http.Request) {
@@ -69,9 +121,19 @@ func (f *fakeOpenAI) serve(w http.ResponseWriter, r *http.Request) {
 		f.deleted = append(f.deleted, strings.TrimPrefix(r.URL.Path, "/v1/files/"))
 		_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true})
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/responses":
+		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.Unmarshal(raw, &body)
 		f.bodies = append(f.bodies, body)
+		if msg := apiRefusal(raw); msg != "" {
+			// Refused like the API does, before any scripted reply.
+			f.refusals = append(f.refusals, msg)
+			refusal, _ := json.Marshal(map[string]any{"error": map[string]any{
+				"message": msg, "type": "invalid_request_error", "code": nil, "param": nil,
+			}})
+			replyStatus(http.StatusBadRequest, string(refusal))(w)
+			return
+		}
 		if len(f.replies) == 0 {
 			f.t.Errorf("unexpected request %d to /v1/responses", len(f.bodies))
 			w.WriteHeader(http.StatusInternalServerError)
@@ -306,15 +368,12 @@ func TestChat_VideoReadsBesideFunctionCallsReturnTheFunctionCalls(t *testing.T) 
 func TestChat_UnknownVideoIDGetsAnExplanation(t *testing.T) {
 	video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
 	f, p := newFakeOpenAI(t,
-		replyJSON(response([]map[string]any{
-			{
-				"type":      "video_metadata_call",
-				"id":        "vmc",
-				"call_id":   "call_meta",
-				"execution": "client",
-				"video_id":  "nope",
-			},
-		}, 10, 0)),
+		// A read is answered with an explanation; a metadata call can only
+		// be answered with metadata (see TestChat_ClientVideoRefusals).
+		readCallReply("nope", 10, map[string]any{
+			"start_seconds": 0, "end_seconds": 1, "modalities": []string{"frames"},
+			"frames": map[string]any{"fps": 1},
+		}),
 		replyJSON(response(textOutput("ok"), 10, 0)),
 	)
 	if _, err := p.Chat(context.Background(), []Message{
@@ -791,4 +850,226 @@ func TestChat_VideoGenerationFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// videoRefs are the video ids a request references, in order.
+func videoRefs(body map[string]any) []string {
+	var ids []string
+	for _, item := range inputItems(body) {
+		parts, _ := item["content"].([]any)
+		for _, part := range parts {
+			if m, _ := part.(map[string]any); m["type"] == "input_video_reference" {
+				ids = append(ids, fmt.Sprint(m["video_id"]))
+			}
+		}
+	}
+	return ids
+}
+
+// askForMetadata is a model that asks for the metadata of every video its
+// request references, as the real one does before it reads.
+func (f *fakeOpenAI) askForMetadata() func(w http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		ids := videoRefs(f.bodies[len(f.bodies)-1])
+		calls := make([]map[string]any, 0, len(ids))
+		for i, id := range ids {
+			calls = append(calls, metadataCall(id, fmt.Sprintf("call_meta_%d", i)))
+		}
+		replyJSON(response(calls, 100, 0))(w)
+	}
+}
+
+func metadataCall(id, callID string) map[string]any {
+	return map[string]any{
+		"type": "video_metadata_call", "id": "vmc_" + callID, "call_id": callID, "execution": "client", "video_id": id,
+	}
+}
+
+// outputsOf are the app's answers to client video calls in a request, by
+// call id.
+func outputsOf(body map[string]any) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	for _, item := range inputItems(body) {
+		if t, _ := item["type"].(string); strings.HasSuffix(t, "_call_output") {
+			out[fmt.Sprint(item["call_id"])] = item
+		}
+	}
+	return out
+}
+
+func requireMetadataOutput(t *testing.T, body map[string]any, callID string) {
+	t.Helper()
+	item, ok := outputsOf(body)[callID]
+	if !ok || item["type"] != "video_metadata_call_output" {
+		t.Fatalf("call %s was answered with %v, want its metadata", callID, item)
+	}
+	if meta, _ := item["output"].(map[string]any); meta["width"] != float64(320) {
+		t.Fatalf("call %s was answered with %v, want the video's metadata", callID, item["output"])
+	}
+}
+
+// A client video call is never answered with something the API refuses, and
+// a refusal never costs the agent its films: the API took a string answer
+// to a read call only; a metadata call got "Client metadata calls require
+// video metadata", the retry after a refused round sent the same strings, and
+// every film was dropped.
+func TestChat_ClientVideoRefusals(t *testing.T) {
+	mediaOf := func(paths ...string) []Message {
+		refs := make([]string, 0, len(paths))
+		for _, path := range paths {
+			refs = append(refs, testLocalRef("video/mp4", path))
+		}
+		return []Message{{Role: "user", Content: "watch them", Media: refs}}
+	}
+	tooLong := `{"error":{"message":"Your input exceeds the context window of this model.",` +
+		`"type":"invalid_request_error","code":"context_length_exceeded","param":"input"}}`
+
+	t.Run("a compression with 17 decimals is replayed with at most 15", func(t *testing.T) {
+		video := mediatest.Video(t, t.TempDir(), "clip.mp4", 2, true)
+		id := videoID(video)
+		f, p := newFakeOpenAI(t,
+			readCallReply(id, 100, map[string]any{
+				"start_seconds": 0, "end_seconds": 2, "modalities": []string{"frames"},
+				"frames":      map[string]any{"fps": 1, "size": map[string]any{"width": 64, "height": 48}},
+				"compression": 0.30000000000000004,
+			}),
+			replyJSON(response(textOutput("A test pattern."), 200, 0)),
+		)
+		out, err := p.Chat(context.Background(), mediaOf(video), functionTool, "gpt-6.3-astra", nativeOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Content != "A test pattern." || len(f.bodies) != 2 {
+			var note string
+			if last := asJSON(f.bodies[len(f.bodies)-1]); strings.Contains(last, "could not be given to you") {
+				note = last[strings.Index(last, "[video"):]
+			}
+			t.Fatalf("content = %q after %d requests (refused: %q); the film was dropped: %s",
+				out.Content, len(f.bodies), f.refusals, note)
+		}
+		for _, item := range inputItems(f.bodies[1]) {
+			if item["type"] == "video_read_call" && item["compression"] != 0.3 {
+				t.Fatalf("the read call was replayed with compression %v, want 0.3", item["compression"])
+			}
+		}
+		if out := outputsOf(f.bodies[1])["call_read"]; out["type"] != "video_read_call_output" {
+			t.Fatalf("the read was answered with %v", out)
+		}
+	})
+
+	t.Run("a refused round is retried with the metadata, not a string", func(t *testing.T) {
+		video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, true)
+		id := videoID(video)
+		f, p := newFakeOpenAI(t,
+			replyJSON(response([]map[string]any{
+				metadataCall(id, "call_meta"),
+				{
+					"type": "video_read_call", "id": "vrc", "call_id": "call_read", "execution": "client",
+					"video_id": id, "status": "completed", "compression": 0.05, "start_seconds": 0, "end_seconds": 1,
+					"modalities": []string{"frames"},
+					"frames":     map[string]any{"fps": 1, "size": map[string]any{"width": 64, "height": 48}},
+				},
+			}, 1000, 0)),
+			replyStatus(http.StatusBadRequest, tooLong),
+			replyJSON(response(textOutput("answered from the metadata"), 1100, 0)),
+		)
+		out, err := p.Chat(context.Background(), mediaOf(video), functionTool, "gpt-6.3-astra", nativeOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Content != "answered from the metadata" || len(f.bodies) != 3 {
+			t.Fatalf("content = %q after %d requests (refused: %q)", out.Content, len(f.bodies), f.refusals)
+		}
+		requireMetadataOutput(t, f.bodies[2], "call_meta")
+		got := fmt.Sprint(outputsOf(f.bodies[2])["call_read"]["output"])
+		if !strings.Contains(got, "could not be sent") {
+			t.Fatalf("the refused read was answered with %q", got)
+		}
+	})
+
+	t.Run("the read limit still answers a metadata call with the metadata", func(t *testing.T) {
+		video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
+		id := videoID(video)
+		var replies []func(w http.ResponseWriter)
+		for round := 1; round <= maxVideoReadRounds; round++ {
+			replies = append(replies, replyJSON(response(
+				[]map[string]any{metadataCall(id, fmt.Sprintf("call_meta_%d", round))}, 100, 0)))
+		}
+		replies = append(replies,
+			replyJSON(response([]map[string]any{
+				metadataCall(id, "call_meta_last"),
+				{
+					"type": "video_read_call", "id": "vrc", "call_id": "call_read_last", "execution": "client",
+					"video_id": id, "status": "completed", "compression": 0.05, "start_seconds": 0, "end_seconds": 1,
+					"modalities": []string{"frames"},
+					"frames":     map[string]any{"fps": 1, "size": map[string]any{"width": 64, "height": 48}},
+				},
+			}, 100, 0)),
+			replyJSON(response(textOutput("enough"), 100, 0)),
+		)
+		f, p := newFakeOpenAI(t, replies...)
+		out, err := p.Chat(context.Background(), mediaOf(video), functionTool, "gpt-6.3-astra", nativeOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Content != "enough" || len(f.bodies) != maxVideoReadRounds+2 {
+			t.Fatalf("content = %q after %d requests (refused: %q)", out.Content, len(f.bodies), f.refusals)
+		}
+		last := f.bodies[len(f.bodies)-1]
+		requireMetadataOutput(t, last, "call_meta_last")
+		got := fmt.Sprint(outputsOf(last)["call_read_last"]["output"])
+		if !strings.Contains(got, "No more video reads") {
+			t.Fatalf("the read past the limit was answered with %q", got)
+		}
+	})
+
+	t.Run("a film that cannot be read is a note, and the others are still shown", func(t *testing.T) {
+		dir := t.TempDir()
+		good := mediatest.Video(t, dir, "good.mp4", 2, true)
+		bad := filepath.Join(dir, "bad.mp4")
+		if err := os.WriteFile(bad, []byte("not a video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, p := newFakeOpenAI(t,
+			// The model asks about every film it was given.
+			nil,
+			replyJSON(response(textOutput("good.mp4 is a test pattern; bad.mp4 was not shown."), 200, 0)),
+		)
+		f.replies[0] = f.askForMetadata()
+		out, err := p.Chat(context.Background(), mediaOf(bad, good), functionTool, "gpt-6.3-astra", nativeOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(f.bodies) != 2 || out.Content == "" {
+			t.Fatalf("content = %q after %d requests (refused: %q)", out.Content, len(f.bodies), f.refusals)
+		}
+		if refs := videoRefs(f.bodies[0]); len(refs) != 1 || refs[0] != videoID(good) {
+			t.Fatalf("the first request references %q, want only %q", refs, videoID(good))
+		}
+		first := asJSON(f.bodies[0])
+		if !strings.Contains(first, "video bad.mp4 could not be given to you") ||
+			!strings.Contains(first, "not been reviewed") || strings.Contains(first, bad) {
+			t.Fatalf("the unreadable film has no honest note (or its path leaked): %s", first)
+		}
+		requireMetadataOutput(t, f.bodies[1], "call_meta_0")
+	})
+
+	t.Run("a metadata call for a video the request lacks is answered without the video", func(t *testing.T) {
+		video := mediatest.Video(t, t.TempDir(), "clip.mp4", 1, false)
+		f, p := newFakeOpenAI(t,
+			replyJSON(response([]map[string]any{metadataCall("nope", "call_meta")}, 10, 0)),
+			replyJSON(response(textOutput("I could not watch it."), 10, 0)),
+		)
+		out, err := p.Chat(context.Background(), mediaOf(video), functionTool, "gpt-6.3-astra", nativeOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Content != "I could not watch it." || len(f.bodies) != 2 {
+			t.Fatalf("content = %q after %d requests (refused: %q)", out.Content, len(f.bodies), f.refusals)
+		}
+		last := asJSON(f.bodies[1])
+		if strings.Contains(last, "input_video_reference") || !strings.Contains(last, "not been reviewed") {
+			t.Fatalf("the fallback request keeps the video or hides that it was not reviewed: %s", last)
+		}
+	})
 }
