@@ -2,6 +2,8 @@ package openai_responses_common
 
 import (
 	"encoding/json"
+	"strconv"
+	"strings"
 
 	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/responses"
@@ -111,9 +113,11 @@ func HasFunctionCalls(output []responses.ResponseOutputItemUnion) bool {
 	return false
 }
 
-// OutputAsInput returns a response's output items as input items, unchanged,
-// for a stateless (store=false) continuation: the model's reasoning and its
-// calls go back before the app's answers to them.
+// OutputAsInput returns a response's output items as input items for a
+// stateless (store=false) continuation: the model's reasoning and its calls
+// go back before the app's answers to them. They go back unchanged, except
+// that the numbers of a video call keep at most maxReplayDecimals decimal
+// places (see shortenVideoCall).
 func OutputAsInput(output []responses.ResponseOutputItemUnion) []responses.ResponseInputItemUnionParam {
 	items := make([]responses.ResponseInputItemUnionParam, 0, len(output))
 	for _, item := range output {
@@ -121,9 +125,77 @@ func OutputAsInput(output []responses.ResponseOutputItemUnion) []responses.Respo
 		if raw == "" {
 			continue
 		}
+		if item.Type == VideoReadCallType || item.Type == VideoMetadataCallType {
+			raw = shortenVideoCall(raw)
+		}
 		items = append(items, param.Override[responses.ResponseInputItemUnionParam](json.RawMessage(raw)))
 	}
 	return items
+}
+
+// maxReplayDecimals is how many decimal places of a number the app sends
+// back in a replayed video call. The API takes at most 16 and refuses more
+// ("Invalid input compression: expected at most 16 decimal places, received
+// 17."), though its own model writes them: compression 0.30000000000000004
+// has 17. A refused round is retried and then answered without the video, so
+// the model's own call must go back in a form the API takes.
+const maxReplayDecimals = 15
+
+// shortenVideoCall returns a video call's JSON with every number rounded to
+// at most maxReplayDecimals decimal places, or raw itself when none has
+// more (so an ordinary call goes back byte for byte as the model wrote it).
+func shortenVideoCall(raw string) string {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var call any
+	if err := dec.Decode(&call); err != nil {
+		return raw
+	}
+	call, changed := shortenNumbers(call)
+	if !changed {
+		return raw
+	}
+	shortened, err := json.Marshal(call)
+	if err != nil {
+		return raw
+	}
+	return string(shortened)
+}
+
+func shortenNumbers(v any) (any, bool) {
+	changed := false
+	switch v := v.(type) {
+	case map[string]any:
+		for key, value := range v {
+			var c bool
+			v[key], c = shortenNumbers(value)
+			changed = changed || c
+		}
+		return v, changed
+	case []any:
+		for i, value := range v {
+			var c bool
+			v[i], c = shortenNumbers(value)
+			changed = changed || c
+		}
+		return v, changed
+	case json.Number:
+		text := v.String()
+		_, fraction, _ := strings.Cut(text, ".")
+		if !strings.ContainsAny(text, "eE") && len(fraction) <= maxReplayDecimals {
+			return v, false
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return v, false
+		}
+		short := strconv.FormatFloat(f, 'f', maxReplayDecimals, 64)
+		if strings.Contains(short, ".") {
+			short = strings.TrimRight(strings.TrimRight(short, "0"), ".")
+		}
+		return json.Number(short), true
+	}
+	return v, false
 }
 
 // VideoMetadataOutput answers a video_metadata_call.
@@ -147,24 +219,24 @@ func VideoReadOutput(callID string, result nativemedia.ReadResult) responses.Res
 	})
 }
 
-// VideoCallFailure answers a video call that cannot be served with a short
-// explanation, as the API asks ("return a brief explanation as an output
-// string with the same call_id and status completed").
-func VideoCallFailure(call ClientVideoCall, message string) responses.ResponseInputItemUnionParam {
-	outputType := "video_read_call_output"
-	if call.Type == VideoMetadataCallType {
-		outputType = "video_metadata_call_output"
-	}
-	item := map[string]any{
-		"type":      outputType,
+// VideoReadFailure answers a video_read_call that cannot be served with a
+// short explanation, as the API asks ("return a brief explanation as an
+// output string with the same call_id and status completed").
+//
+// There is no such answer for a video_metadata_call: the API takes only the
+// video's metadata for it and refuses a string ("Client metadata calls
+// require video metadata."), and one refused answer sends the whole round
+// back and, when retried, drops every video. So this takes the call id of a
+// read, a metadata call is answered with VideoMetadataOutput, and a video
+// without metadata is never offered to the model.
+func VideoReadFailure(callID, message string) responses.ResponseInputItemUnionParam {
+	return rawInputItem(map[string]any{
+		"type":      "video_read_call_output",
 		"execution": "client",
-		"call_id":   call.CallID,
+		"call_id":   callID,
 		"output":    message,
-	}
-	if outputType == "video_read_call_output" {
-		item["status"] = "completed"
-	}
-	return rawInputItem(item)
+		"status":    "completed",
+	})
 }
 
 func rawInputItem(v map[string]any) responses.ResponseInputItemUnionParam {

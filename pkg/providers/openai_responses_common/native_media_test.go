@@ -252,15 +252,57 @@ func TestVideoCallOutputs(t *testing.T) {
 		t.Fatalf("VideoReadOutput = %s", got)
 	}
 
-	failure := VideoCallFailure(ClientVideoCall{Type: VideoReadCallType, CallID: "call_r"}, "too long")
+	failure := VideoReadFailure("call_r", "too long")
 	if got := mustJSON(t, failure); got != `{"call_id":"call_r","execution":"client","output":"too long",`+
 		`"status":"completed","type":"video_read_call_output"}` {
-		t.Fatalf("VideoCallFailure(read) = %s", got)
+		t.Fatalf("VideoReadFailure = %s", got)
 	}
-	failure = VideoCallFailure(ClientVideoCall{Type: VideoMetadataCallType, CallID: "call_m"}, "gone")
-	if got := mustJSON(t, failure); got != `{"call_id":"call_m","execution":"client","output":"gone",`+
-		`"type":"video_metadata_call_output"}` {
-		t.Fatalf("VideoCallFailure(metadata) = %s", got)
+}
+
+// The API takes at most 16 decimal places in a number of a replayed video
+// call and its model writes 17 (compression 0.30000000000000004): the call
+// goes back with at most 15, and a call that needs no change goes back byte
+// for byte.
+func TestOutputAsInput_ShortensTheNumbersOfVideoCalls(t *testing.T) {
+	const body = `{"id":"r","object":"response","status":"completed","output":[` +
+		`{"type":"video_read_call","id":"vrc_1","call_id":"call_r","execution":"client","video_id":"film",` +
+		`"status":"completed","start_seconds":0.30000000000000004,"end_seconds":3,"modalities":["frames"],` +
+		`"frames":{"fps":0.1,"crop":{"x":1,"y":2,"width":3,"height":4}},"compression":0.30000000000000004},` +
+		`{"type":"video_read_call","id":"vrc_2","call_id":"call_s","execution":"client","video_id":"film",` +
+		`"compression":0.05,"start_seconds":1.5},` +
+		`{"type":"function_call","id":"fc","call_id":"call_f","name":"noop",` +
+		`"arguments":"{\"x\":0.30000000000000004}"}` +
+		`]}`
+	var resp responses.Response
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatal(err)
+	}
+	items := OutputAsInput(resp.Output)
+	if len(items) != 3 {
+		t.Fatalf("OutputAsInput returned %d items, want 3", len(items))
+	}
+
+	var long map[string]any
+	if err := json.Unmarshal([]byte(mustJSON(t, items[0])), &long); err != nil {
+		t.Fatal(err)
+	}
+	if long["compression"] != 0.3 || long["start_seconds"] != 0.3 || long["end_seconds"] != 3.0 ||
+		long["video_id"] != "film" || long["call_id"] != "call_r" {
+		t.Fatalf("long call replayed as %v", long)
+	}
+	if frames, _ := long["frames"].(map[string]any); frames["fps"] != 0.1 || frames["crop"] == nil {
+		t.Fatalf("frames replayed as %v", long["frames"])
+	}
+	if got := mustJSON(t, items[0]); strings.Contains(got, "0000000000000004") {
+		t.Fatalf("the call still has 17 decimals: %s", got)
+	}
+
+	// A call with short numbers, and an item that is not a video call, go
+	// back exactly as the model wrote them.
+	for i, want := range []string{resp.Output[1].RawJSON(), resp.Output[2].RawJSON()} {
+		if got := mustJSON(t, items[i+1]); got != want {
+			t.Fatalf("item %d replayed as %s, want %s", i+1, got, want)
+		}
 	}
 }
 

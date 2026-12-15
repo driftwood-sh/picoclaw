@@ -73,11 +73,12 @@ type nativeMediaRequest struct {
 }
 
 type localVideo struct {
-	path   string
-	name   string
-	meta   *nativemedia.Metadata
-	metaOK bool
-	err    error
+	path string
+	name string
+	// meta is the video's metadata. A video is only offered to the model
+	// once it has been probed, so every metadata call the model makes on
+	// it can be answered with this.
+	meta nativemedia.Metadata
 }
 
 func (m *nativeMediaRequest) hasVideo() bool { return len(m.videos) > 0 }
@@ -97,8 +98,11 @@ func (m *nativeMediaRequest) close() {
 
 // prepareNativeMedia decides how each LocalRef in messages is sent. Audio is
 // uploaded once per turn (the turn's Uploads in ctx, or a call-scoped one
-// deleted when Chat returns). A ref the model cannot take, or whose file
-// cannot be sent, becomes a short note so the model knows it was not shown.
+// deleted when Chat returns). A video is probed first: the model asks for a
+// video's metadata before it reads, and the API takes nothing but metadata
+// as the answer, so a video that cannot be probed is never offered. A ref
+// the model cannot take, or whose file cannot be sent, becomes a short note
+// so the model knows it was not shown.
 func (p *Provider) prepareNativeMedia(
 	ctx context.Context,
 	messages []protocoltypes.Message,
@@ -133,7 +137,18 @@ func (p *Provider) prepareNativeMedia(
 			switch kind {
 			case nativemedia.Video:
 				id := videoID(path)
-				m.videos[id] = &localVideo{path: path, name: name}
+				if _, probed := m.videos[id]; !probed {
+					meta, err := nativemedia.Probe(ctx, path)
+					if err != nil {
+						logger.WarnCF("provider.responses", "Video not given to the model", map[string]any{
+							"file":  name,
+							"error": err.Error(),
+						})
+						m.parts[ref] = orc.TextPart(unshownNote(kind, name, probeFailure(err)))
+						continue
+					}
+					m.videos[id] = &localVideo{path: path, name: name, meta: meta}
+				}
 				m.parts[ref] = orc.VideoReferencePart(id)
 				m.native++
 			case nativemedia.Audio:
@@ -143,8 +158,7 @@ func (p *Provider) prepareNativeMedia(
 						"file":  name,
 						"error": err.Error(),
 					})
-					m.parts[ref] = orc.TextPart(fmt.Sprintf("[audio %s could not be given to you: %s]",
-						name, err.Error()))
+					m.parts[ref] = orc.TextPart(unshownNote(kind, name, err.Error()))
 					continue
 				}
 				m.parts[ref] = orc.AudioFilePart(fileID)
@@ -165,13 +179,28 @@ func (m *nativeMediaRequest) dropNative(messages []protocoltypes.Message, reason
 			if !ok || !m.kinds.Has(local.Kind) {
 				continue
 			}
-			m.parts[ref] = orc.TextPart(fmt.Sprintf("[%s %s could not be given to you: %s]",
-				local.Kind, filepath.Base(local.Path), reason))
+			m.parts[ref] = orc.TextPart(unshownNote(local.Kind, filepath.Base(local.Path), reason))
 		}
 	}
 	m.videos = map[string]*localVideo{}
 	m.fileIDs = nil
 	m.native = 0
+}
+
+// unshownNote tells the model a media file was not given to it, and that it
+// has not been reviewed, so it cannot report the file as watched or heard.
+func unshownNote(kind nativemedia.Kind, name, reason string) string {
+	return fmt.Sprintf("[%s %s could not be given to you: %s (it was not shown and has not been reviewed)]",
+		kind, name, reason)
+}
+
+// probeFailure says, for the model, why a video could not be probed. It
+// never carries ffprobe's own output, which names local paths.
+func probeFailure(err error) string {
+	if errors.Is(err, nativemedia.ErrNoFFmpeg) {
+		return err.Error()
+	}
+	return "the file could not be read as a video on this machine"
 }
 
 var videoIDUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -460,6 +489,8 @@ func readTokenBudget(limit int, asked *responses.Response) int {
 // again with its reads answered that way; if that is refused too, the call
 // is made without the video (withoutVideo). So a read never reaches the
 // agent as a context overflow, and never triggers history compaction.
+// Only reads are ever refused this way: a metadata call is answered with
+// the video's metadata in every round (answerCalls).
 //
 // It returns the last response and the usage of each earlier request, in
 // order: every request is its own usage record (a request's size decides
@@ -502,14 +533,16 @@ func (p *Provider) serveVideoReads(
 		base = append(base, orc.OutputAsInput(apiResp.Output)...)
 		budget.tokens = readTokenBudget(budget.limit, apiResp) - readCallTokens*len(calls)
 		stats := map[string]any{"model": model, "round": round, "reads": len(calls), "token_budget": budget.tokens}
-		items := append(responses.ResponseInputParam(nil), base...)
-		for _, call := range calls {
-			if round > maxVideoReadRounds {
-				items = append(items, orc.VideoCallFailure(call,
-					"No more video reads in this step: answer from what you have already read."))
-				continue
-			}
-			items = append(items, media.answer(ctx, call, &budget, stats))
+		refuseReads := ""
+		if round > maxVideoReadRounds {
+			refuseReads = "No more video reads in this step: answer from what you have already read."
+		}
+		items, unanswerable := media.answerCalls(ctx, base, calls, &budget, stats, refuseReads)
+		if unanswerable != "" {
+			logger.WarnCF("provider.responses", "Video call cannot be answered; answering without the video",
+				map[string]any{"model": model, "round": round, "error": unanswerable})
+			final, err := withoutVideo(unanswerable)
+			return final, earlier, err
 		}
 		logger.InfoCF("provider.responses", "Served video reads", stats)
 
@@ -520,11 +553,12 @@ func (p *Provider) serveVideoReads(
 		if refusal != "" {
 			logger.WarnCF("provider.responses", "API refused a video read round; asking the model for less",
 				map[string]any{"model": model, "round": round, "error": refusal})
-			items = append(responses.ResponseInputParam(nil), base...)
-			for _, call := range calls {
-				items = append(items, orc.VideoCallFailure(call, fmt.Sprintf(
-					"This read could not be sent (%s): ask for fewer frames, a smaller frame size or a "+
-						"shorter range.", refusal)))
+			items, unanswerable = media.answerCalls(ctx, base, calls, &budget, stats, fmt.Sprintf(
+				"This read could not be sent (%s): ask for fewer frames, a smaller frame size or a "+
+					"shorter range.", refusal))
+			if unanswerable != "" {
+				final, withoutErr := withoutVideo(unanswerable)
+				return final, earlier, withoutErr
 			}
 			next, refusal, err = p.sendReadRound(ctx, requestURL, requestBody, items)
 			if err != nil {
@@ -543,6 +577,41 @@ func (p *Provider) serveVideoReads(
 		apiResp = next
 	}
 	return apiResp, earlier, nil
+}
+
+// answerCalls answers a round's client video calls on top of base. A
+// metadata call always gets the video's metadata: it is all the API takes
+// for one (a string answer is refused, "Client metadata calls require video
+// metadata"), and it costs no frames, so it is answered even in a round
+// whose reads are refused. A read is served, or answered with refuseReads
+// when that is set. unanswerable is not empty when the round cannot be sent
+// at all, because a metadata call names a video this request does not have:
+// the caller answers without the video.
+func (m *nativeMediaRequest) answerCalls(
+	ctx context.Context,
+	base responses.ResponseInputParam,
+	calls []orc.ClientVideoCall,
+	budget *readBudget,
+	stats map[string]any,
+	refuseReads string,
+) (items responses.ResponseInputParam, unanswerable string) {
+	items = append(responses.ResponseInputParam(nil), base...)
+	for _, call := range calls {
+		switch {
+		case call.Type == orc.VideoMetadataCallType:
+			video, ok := m.videos[call.VideoID]
+			if !ok {
+				return nil, fmt.Sprintf("its reads could not be served: the model asked for the metadata of "+
+					"a video (%q) that is not in this request", call.VideoID)
+			}
+			items = append(items, orc.VideoMetadataOutput(call.CallID, video.meta))
+		case refuseReads != "":
+			items = append(items, orc.VideoReadFailure(call.CallID, refuseReads))
+		default:
+			items = append(items, m.answerRead(ctx, call, budget, stats))
+		}
+	}
+	return items, ""
 }
 
 // sendReadRound sends one read round with input items. A 400 or 413 is the
@@ -575,11 +644,11 @@ func (p *Provider) sendReadRound(
 	return &next, "", nil
 }
 
-// answer serves one client video call from the local file. A read is
-// planned and checked against the round's token and byte budgets and the
+// answerRead serves one client video_read_call from the local file. A read
+// is planned and checked against the round's token and byte budgets and the
 // turn's allowance before anything is decoded; one that does not fit is
 // answered with what to ask for instead.
-func (m *nativeMediaRequest) answer(
+func (m *nativeMediaRequest) answerRead(
 	ctx context.Context,
 	call orc.ClientVideoCall,
 	budget *readBudget,
@@ -587,38 +656,20 @@ func (m *nativeMediaRequest) answer(
 ) responses.ResponseInputItemUnionParam {
 	video, ok := m.videos[call.VideoID]
 	if !ok {
-		return orc.VideoCallFailure(call, fmt.Sprintf("There is no video with id %q.", call.VideoID))
-	}
-	if !video.metaOK && video.err == nil {
-		meta, err := nativemedia.Probe(ctx, video.path)
-		if err != nil {
-			video.err = err
-		} else {
-			video.meta, video.metaOK = &meta, true
-		}
-	}
-	if video.err != nil {
-		logger.WarnCF("provider.responses", "Video cannot be read", map[string]any{
-			"video_id": call.VideoID,
-			"error":    video.err.Error(),
-		})
-		return orc.VideoCallFailure(call, "This video cannot be read on this machine.")
-	}
-	if call.Type == orc.VideoMetadataCallType {
-		return orc.VideoMetadataOutput(call.CallID, *video.meta)
+		return orc.VideoReadFailure(call.CallID, fmt.Sprintf("There is no video with id %q.", call.VideoID))
 	}
 
-	plan, err := nativemedia.PlanRead(*video.meta, call.Read)
+	plan, err := nativemedia.PlanRead(video.meta, call.Read)
 	if err != nil {
-		return orc.VideoCallFailure(call, err.Error())
+		return orc.VideoReadFailure(call.CallID, err.Error())
 	}
 	if refusal := budget.refuse(plan); refusal != "" {
 		stats["refused"] = addInt(stats["refused"], 1)
-		return orc.VideoCallFailure(call, refusal)
+		return orc.VideoReadFailure(call.CallID, refusal)
 	}
 	if ok, leftTokens, leftFrames := m.quota.Take(plan.EstimatedTokens, plan.Frames); !ok {
 		stats["refused"] = addInt(stats["refused"], 1)
-		return orc.VideoCallFailure(call, fmt.Sprintf(
+		return orc.VideoReadFailure(call.CallID, fmt.Sprintf(
 			"This turn's video allowance is nearly used up (%d tokens and %d frames left, this read needs "+
 				"about %d tokens and %d frames): answer from what you have already read, or read much less.",
 			leftTokens, leftFrames, plan.EstimatedTokens, plan.Frames))
@@ -628,19 +679,19 @@ func (m *nativeMediaRequest) answer(
 	if err != nil {
 		var readErr *nativemedia.ReadError
 		if errors.As(err, &readErr) {
-			return orc.VideoCallFailure(call, readErr.Error())
+			return orc.VideoReadFailure(call.CallID, readErr.Error())
 		}
 		logger.WarnCF("provider.responses", "Video read failed", map[string]any{
 			"video_id": call.VideoID,
 			"error":    err.Error(),
 		})
-		return orc.VideoCallFailure(call, "This read failed. Try a shorter range.")
+		return orc.VideoReadFailure(call.CallID, "This read failed. Try a shorter range.")
 	}
 	// The estimate bounds the frames; a decoded read past the byte budget
 	// (pathological frames) is still refused rather than sent.
 	if result.InlineBytes() > budget.inline {
 		stats["refused"] = addInt(stats["refused"], 1)
-		return orc.VideoCallFailure(call, fmt.Sprintf(
+		return orc.VideoReadFailure(call.CallID, fmt.Sprintf(
 			"This read is %d MB, more than the %d MB left for reads in this step: "+
 				"ask for fewer frames, a smaller size or a shorter range.",
 			result.InlineBytes()>>20, budget.inline>>20))
