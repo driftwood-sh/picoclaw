@@ -314,16 +314,23 @@ func TestLook_GIFPreviewReference(t *testing.T) {
 func TestLoadImage_OpensEveryAdvertisedFormat(t *testing.T) {
 	// 1x1 images.
 	fixtures := map[string]string{
-		"a.jpg":  "/9j/2wCEAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBABAwMDBAMECAQECBALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/AAAsIAAEAAQEBEQD/xAAUAAEAAAAAAAAAAAAAAAAAAAAJ/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwBUQf/Z",
-		"a.png":  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
-		"a.gif":  stillRedGIF,
-		"a.webp": "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
-		"a.bmp":  "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAATCwAAEwsAAAAAAAAAAAAAAAD/AA==",
+		"JPEG": "/9j/2wCEAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBABAwMDBAMECAQECBALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/AAAsIAAEAAQEBEQD/xAAUAAEAAAAAAAAAAAAAAAAAAAAJ/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwBUQf/Z",
+		"PNG":  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+		"GIF":  stillRedGIF,
+		"WebP": "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
+		"BMP":  "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAATCwAAEwsAAAAAAAAAAAAAAAD/AA==",
 	}
-	for name, fixture := range fixtures {
-		t.Run(name, func(t *testing.T) {
+	// The list the model reads, so a newly advertised format needs a fixture here.
+	_, list, _ := strings.Cut(NewLoadImageTool("", true, 0, nil).Description(), "Supported formats: ")
+	list, _, _ = strings.Cut(list, ".")
+	for _, format := range strings.Split(list, ", ") {
+		t.Run(format, func(t *testing.T) {
+			fixture, ok := fixtures[format]
+			if !ok {
+				t.Fatalf("no fixture for advertised format %q", format)
+			}
 			dir := t.TempDir()
-			path := writeImageFixture(t, dir, name, fixture)
+			path := writeImageFixture(t, dir, "a."+strings.ToLower(format), fixture)
 			tool := NewLoadImageTool(dir, true, 0, media.NewFileMediaStore())
 			ctx := WithToolContext(context.Background(), "test", "chat1")
 			if result := tool.Execute(ctx, map[string]any{"path": path}); result.IsError {
