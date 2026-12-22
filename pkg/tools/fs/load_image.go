@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"image"
+	_ "image/gif" // image.Decode only knows formats that are linked in
 	"image/jpeg"
+	_ "image/png"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -150,15 +152,15 @@ func (t *LoadImageTool) load(resolved, channel, chatID string, temporary bool) *
 	}
 
 	filename := filepath.Base(resolved)
-	storedPath, storedType, resized, err := normalizeVisionImage(resolved)
+	storedPath, storedType, converted, err := normalizeVisionImage(resolved)
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("failed to prepare image: %v", err))
 	}
 	cleanupPolicy := media.CleanupPolicyForgetOnly
-	if temporary && resized {
+	if temporary && converted {
 		_ = os.Remove(resolved)
 	}
-	if resized || temporary {
+	if converted || temporary {
 		cleanupPolicy = media.CleanupPolicyDeleteOnCleanup
 	}
 	scope := fmt.Sprintf("tool:load_image:%s:%s", channel, chatID)
@@ -170,7 +172,7 @@ func (t *LoadImageTool) load(resolved, channel, chatID string, temporary bool) *
 		CleanupPolicy: cleanupPolicy,
 	}, scope)
 	if err != nil {
-		if resized {
+		if converted {
 			_ = os.Remove(storedPath)
 		}
 		return ErrorResult(fmt.Sprintf("failed to register image in media store: %v", err))
@@ -179,7 +181,11 @@ func (t *LoadImageTool) load(resolved, channel, chatID string, temporary bool) *
 	// Build the tool result text. The media:// ref in Media will be picked
 	// up by resolveMediaRefs in agent_media.go and base64-encoded for tool
 	// result messages (role="tool"), so the LLM can see the image content.
-	msg := fmt.Sprintf("Image loaded: %s\n[image: photo]", filename)
+	note := ""
+	if mediaType == "image/gif" {
+		note = " (GIF: only the first frame is shown)"
+	}
+	msg := fmt.Sprintf("Image loaded: %s%s\n[image: photo]", filename, note)
 
 	return &ToolResult{
 		ForLLM:  msg,
@@ -191,7 +197,7 @@ func (t *LoadImageTool) load(resolved, channel, chatID string, temporary bool) *
 	}
 }
 
-func normalizeVisionImage(path string) (storedPath, contentType string, resized bool, err error) {
+func normalizeVisionImage(path string) (storedPath, contentType string, converted bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", "", false, err
@@ -202,7 +208,9 @@ func normalizeVisionImage(path string) (storedPath, contentType string, resized 
 	if err != nil {
 		return "", "", false, fmt.Errorf("decode dimensions: %w", err)
 	}
-	if cfg.Width <= maxVisionImageDimension && cfg.Height <= maxVisionImageDimension {
+	// A GIF is never sent as it is: providers refuse animated ones.
+	fits := cfg.Width <= maxVisionImageDimension && cfg.Height <= maxVisionImageDimension
+	if fits && format != "gif" {
 		return path, "image/" + format, false, nil
 	}
 	if _, err := f.Seek(0, 0); err != nil {
@@ -213,11 +221,22 @@ func normalizeVisionImage(path string) (storedPath, contentType string, resized 
 		return "", "", false, fmt.Errorf("decode pixels: %w", err)
 	}
 
-	scale := float64(maxVisionImageDimension) / float64(max(cfg.Width, cfg.Height))
+	scale := min(1, float64(maxVisionImageDimension)/float64(max(cfg.Width, cfg.Height)))
 	width := max(1, int(float64(cfg.Width)*scale))
 	height := max(1, int(float64(cfg.Height)*scale))
 	dst := image.NewRGBA(image.Rect(0, 0, width, height))
-	draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+	target := dst.Bounds()
+	if format == "gif" {
+		// image.Decode returns the first frame, which may be transparent or
+		// cover only part of the GIF's screen. JPEG has no transparency.
+		draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+		frame := src.Bounds()
+		target = image.Rect(
+			int(float64(frame.Min.X)*scale), int(float64(frame.Min.Y)*scale),
+			int(float64(frame.Max.X)*scale), int(float64(frame.Max.Y)*scale),
+		)
+	}
+	draw.CatmullRom.Scale(dst, target, src, src.Bounds(), draw.Over, nil)
 
 	tmp, err := os.CreateTemp("", "picoclaw-load-image-*.jpg")
 	if err != nil {
@@ -227,7 +246,7 @@ func normalizeVisionImage(path string) (storedPath, contentType string, resized 
 	if err := jpeg.Encode(tmp, dst, &jpeg.Options{Quality: 90}); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return "", "", false, fmt.Errorf("encode resized image: %w", err)
+		return "", "", false, fmt.Errorf("encode image: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
