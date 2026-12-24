@@ -2,15 +2,18 @@ package fstools
 
 import (
 	"context"
+	"encoding/base64"
 	"image"
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/sipeed/picoclaw/pkg/config"
 	"github.com/sipeed/picoclaw/pkg/media"
+	"github.com/sipeed/picoclaw/pkg/providers/nativemedia"
 )
 
 func TestLoadImage_PathRequired(t *testing.T) {
@@ -196,5 +199,143 @@ func TestLoadImage_SuccessPath(t *testing.T) {
 	}
 	if resolved != imgPath {
 		t.Errorf("expected resolved path %q, got %q", imgPath, resolved)
+	}
+}
+
+// Fixed bytes: importing image/gif in this package's tests would register the
+// decoder and hide its absence from the released binary.
+const (
+	stillRedGIF = "R0lGODlhCAAIAAAAACH5BAEAAAAALAAAAAAIAAgAgQAAAP8AAAAA/wAAAAIHjI+py+1dAAA7"
+	// Two frames, red then blue.
+	animatedGIF = "R0lGODlhCAAIAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQBCgAAACwAAAAACAAIAIEAAAD/AAAAAP8AAAACB4yPqcvtXQAAIfkEAQoAAAAsAAAAAAgACACBAAAA/wAAAAD/AAAAAgeUj6nL7V0AADs="
+	// A 16x16 screen whose only frame covers the bottom half: transparent
+	// on the left, red on the right.
+	partialGIF = "R0lGODlhEAAQAIEAAAAAAP8AAAAA/wAAACH5BAEAAAAALAAACAAQAAgAAAIThG+hq4jM3IFLJhoswNly/XlYAQA7"
+)
+
+func writeImageFixture(t *testing.T, dir, name, encoded string) string {
+	t.Helper()
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func decodeStoredImage(t *testing.T, store media.MediaStore, ref string) (image.Image, string) {
+	t.Helper()
+	path, meta, err := store.ResolveWithMeta(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img, meta.ContentType
+}
+
+func assertPixel(t *testing.T, img image.Image, x, y int, wantR, wantG, wantB uint32) {
+	t.Helper()
+	r, g, b, _ := img.At(x, y).RGBA()
+	for _, c := range [][2]uint32{{r >> 8, wantR}, {g >> 8, wantG}, {b >> 8, wantB}} {
+		if max(c[0], c[1])-min(c[0], c[1]) > 40 {
+			t.Fatalf("pixel (%d,%d) = %d,%d,%d, want %d,%d,%d", x, y, r>>8, g>>8, b>>8, wantR, wantG, wantB)
+		}
+	}
+}
+
+func TestLoadImage_GIFShowsItsFirstFrame(t *testing.T) {
+	for name, fixture := range map[string]string{"still": stillRedGIF, "animated": animatedGIF} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeImageFixture(t, dir, name+".gif", fixture)
+			store := media.NewFileMediaStore()
+			tool := NewLoadImageTool(dir, true, 0, store)
+			ctx := WithToolContext(context.Background(), "test", "chat1")
+
+			result := tool.Execute(ctx, map[string]any{"path": path})
+			if result.IsError {
+				t.Fatalf("expected success, got: %s", result.ForLLM)
+			}
+			if !strings.Contains(result.ForLLM, "only the first frame") {
+				t.Fatalf("result does not say a single frame is shown: %s", result.ForLLM)
+			}
+			// Providers refuse animated GIFs, so the file itself is never sent.
+			img, contentType := decodeStoredImage(t, store, result.Media[0])
+			if contentType != "image/jpeg" {
+				t.Fatalf("content type = %q, want image/jpeg", contentType)
+			}
+			if img.Bounds() != image.Rect(0, 0, 8, 8) {
+				t.Fatalf("bounds = %v, want the GIF's own 8x8", img.Bounds())
+			}
+			assertPixel(t, img, 4, 4, 255, 0, 0)
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("source GIF must be kept: %v", err)
+			}
+		})
+	}
+}
+
+func TestLook_GIFPreviewReference(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell resolver")
+	}
+	dir := t.TempDir()
+	path := writeImageFixture(t, dir, "preview.gif", partialGIF)
+	store := media.NewFileMediaStore()
+	tool := NewLookTool(NewLoadImageTool(dir, true, 0, store), NewLoadMediaTool(dir, true, nativemedia.Kinds{}, 0, 0, store),
+		[]string{"sh", "-c", `cat "$0"`, path}, "")
+	ctx := WithToolContext(context.Background(), "test", "chat1")
+
+	result := tool.Execute(ctx, map[string]any{"sources": []any{"demo:preview"}})
+	if result.IsError {
+		t.Fatalf("expected success, got: %s", result.ForLLM)
+	}
+	img, _ := decodeStoredImage(t, store, result.Media[0])
+	if img.Bounds() != image.Rect(0, 0, 16, 16) {
+		t.Fatalf("bounds = %v, want the GIF's 16x16 screen", img.Bounds())
+	}
+	// Uncovered and transparent areas are white, so dark text stays readable.
+	assertPixel(t, img, 8, 2, 255, 255, 255)
+	assertPixel(t, img, 2, 13, 255, 255, 255)
+	assertPixel(t, img, 13, 13, 255, 0, 0)
+}
+
+func TestLoadImage_OpensEveryAdvertisedFormat(t *testing.T) {
+	// 1x1 images.
+	fixtures := map[string]string{
+		"JPEG": "/9j/2wCEAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBABAwMDBAMECAQECBALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/AAAsIAAEAAQEBEQD/xAAUAAEAAAAAAAAAAAAAAAAAAAAJ/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwBUQf/Z",
+		"PNG":  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+		"GIF":  stillRedGIF,
+		"WebP": "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
+		"BMP":  "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAATCwAAEwsAAAAAAAAAAAAAAAD/AA==",
+	}
+	// The list the model reads, so a newly advertised format needs a fixture here.
+	_, list, _ := strings.Cut(NewLoadImageTool("", true, 0, nil).Description(), "Supported formats: ")
+	list, _, _ = strings.Cut(list, ".")
+	for _, format := range strings.Split(list, ", ") {
+		t.Run(format, func(t *testing.T) {
+			fixture, ok := fixtures[format]
+			if !ok {
+				t.Fatalf("no fixture for advertised format %q", format)
+			}
+			dir := t.TempDir()
+			path := writeImageFixture(t, dir, "a."+strings.ToLower(format), fixture)
+			tool := NewLoadImageTool(dir, true, 0, media.NewFileMediaStore())
+			ctx := WithToolContext(context.Background(), "test", "chat1")
+			if result := tool.Execute(ctx, map[string]any{"path": path}); result.IsError {
+				t.Fatalf("expected success, got: %s", result.ForLLM)
+			}
+		})
 	}
 }
